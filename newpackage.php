@@ -5,9 +5,11 @@ $info = [
     "author" => "me",
     "name" => "My Package v1.0.0",
     "dependencies" => [
-        "id" => "another_package",
-        "min" => "1.0.0",
-        "optional" => true
+        [
+            "id" => "another_package",
+            "min" => "1.0.0",
+            "optional" => true
+        ]
     ],
     "minCliVersion" => "2.0.0",
     "minPhpVersion" => "8.3.0",
