@@ -324,6 +324,23 @@ class cmd{
     public static function startScript():string{
         return $_SERVER['LAUNCHER_SCRIPT'] ?? 'start.' . (PHP_OS_FAMILY === 'Linux' ? 'sh' : 'bat');
     }
+    /**
+     * Quotes one command line argument for the current platform, ready to put in a command string for exec() and similar.
+     * Windows: always double quoted using Windows command line rules. Linux: escapeshellarg().
+     *
+     * @param string $value The argument to quote.
+     * @return string The quoted argument.
+     */
+    public static function arg(string $value):string{
+        if(PHP_OS_FAMILY !== 'Windows'){
+            return escapeshellarg($value);
+        }
+
+        // processArg() leaves simple values unquoted, but exec() runs commands through cmd.exe, where & | < > ^ ( ) have
+        // special meanings outside quotes, so always quote. Trailing backslashes are doubled so they don't escape the closing quote.
+        $quoted = windowscmd::processArg($value);
+        return str_starts_with($quoted, '"') ? $quoted : '"' . preg_replace('/(\\\\+)$/', '$1$1', $value) . '"';
+    }
 }
 /**
  * Allows you to create command line tables.
@@ -1654,19 +1671,24 @@ class user_input{
      * @return boolean Weather the input was yes.
      */
     public static function yesNo(bool $newline=true):bool{
-        $res = "";
         while(true){
             if($newline){
                 echo "\n";
             }
             echo "y/n ";
+            $line = readline(">");
+            // No input left (no terminal, or piped answers ran out): nobody can answer, so treat it as no.
+            if($line === false){
+                echo "\n";
+                return false;
+            }
+            readline_add_history($line);
 
-            $res = substr(trim(strtolower(self::await())), 0, 1);
-
+            $res = substr(trim(strtolower($line)), 0, 1);
             if($res === "y"){
                 return true;
             }
-            elseif($res === "n"){
+            if($res === "n"){
                 return false;
             }
         }

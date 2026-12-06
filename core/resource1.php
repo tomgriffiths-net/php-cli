@@ -689,8 +689,9 @@ class linuxcmd{
      * @return boolean Weather the package is installed.
      */
     public static function isAptPackageInstalled(string $package):bool{
-        exec('dpkg-query -W ' . escapeshellarg($package), $output, $exitCode);
-        return $exitCode === 0;
+        // dpkg-query -W alone succeeds for any package dpkg knows about, including removed ones (status "rc"), so check for "ii" (installed).
+        exec('dpkg-query -W -f ' . escapeshellarg('${db:Status-Abbrev}') . ' ' . escapeshellarg($package) . ' 2>/dev/null', $output, $exitCode);
+        return $exitCode === 0 && str_starts_with($output[0] ?? '', 'ii');
     }
     /**
      * Makes a command callable by linking it into /usr/local/bin, which is on PATH for every user, shell and sudo.
