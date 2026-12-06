@@ -34,7 +34,8 @@ if exist cli.php (
 
         echo Installing PHP 8.5
 
-        powershell -c "& ([ScriptBlock]::Create((irm 'https://www.php.net/include/download-instructions/windows.ps1'))) -Version 8.5 -ThreadSafe $true"
+        powershell -NoProfile -Command "Invoke-WebRequest 'https://www.php.net/include/download-instructions/windows.ps1' -OutFile '.\php-install.ps1' -UseBasicParsing"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "& '.\php-install.ps1' -Version 8.5.12 -ThreadSafe $true"
 
         if !errorlevel! neq 0 (
             echo Error: PHP installation failed.

@@ -666,20 +666,21 @@ class linuxcmd{
     private static $lastAptUpdate = 0;
 
     /**
-     * Runs a command under sudo.
+     * Runs a command under sudo if not root.
      *
      * @param string $command The command to be passed to sudo.
      * @return integer The exit code of the command.
      */
     public static function sudo(string $command):int{
-        // sudo output bypasses stdout, it goes directly to tty.
-        $process = proc_open('sudo ' . $command, [
-            0 => STDIN,                          // sudo can read password from terminal
-            1 => ['file', '/dev/null', 'w'],     // suppress stdout
-            2 => ['file', '/dev/null', 'w'],     // suppress stderr
-        ], $pipes);
-
-        return proc_close($process);        // blocks until done
+        if(!is_admin::check()){
+            if(cmd::which('sudo') === null){
+                mklog0(3, "Root access is needed but sudo is not installed");
+                return 127;
+            }
+            $command = 'sudo ' . $command;
+        }
+        $process = proc_open($command, [0 => STDIN, 1 => ['file','/dev/null','w'], 2 => ['file','/dev/null','w']], $pipes);
+        return is_resource($process) ? proc_close($process) : 1;
     }
     /**
      * Checks if an apt package is installed.
@@ -692,13 +693,58 @@ class linuxcmd{
         return $exitCode === 0;
     }
     /**
+     * Makes a command callable by linking it into /usr/local/bin, which is on PATH for every user, shell and sudo.
+     *
+     * @param string $target The full path of the executable.
+     * @param string $name The command name to link it as.
+     * @return boolean Whether the link exists now.
+     */
+    public static function linkToPath(string $target, string $name):bool{
+        if(!preg_match('/^[\w.+-]+$/', $name)){
+            mklog0(3, "Invalid command name $name");
+            return false;
+        }
+
+        $link = '/usr/local/bin/' . $name;
+        if(is_link($link) && readlink($link) === $target){
+            return true;
+        }
+        if(file_exists($link) || is_link($link)){
+            mklog0(3, "Cannot link $name: $link already exists");
+            return false;
+        }
+
+        if(self::sudo('ln -s ' . escapeshellarg($target) . ' ' . escapeshellarg($link)) !== 0){
+            mklog0(3, "Failed to create $link");
+            return false;
+        }
+        return true;
+    }
+    /**
+     * Attempt to install an apt package.
+     * @param string $package The name of the package.
+     * @return bool Weather the install was a success.
+     */
+    public static function aptInstall(string $package):bool{
+        if(cmd::which('apt-get') === null){
+            mklog0(3, "apt is not available, please install $package with your package manager");
+            return false;
+        }
+        $command = 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ' . escapeshellarg($package);
+        if(self::sudo($command) === 0){
+            return true;
+        }
+        // Package lists can be stale or missing (fresh installs, containers), refresh and retry once.
+        return self::updateApt(true) && self::sudo($command) === 0;
+    }
+    /**
      * Runs apt update under sudo, has a 1 hour timeout.
      *
      * @param boolean $ignoreTimeout Weather to ignore the timeout.
      * @return boolean Weather the update was a success or an update was done in the last hour and ignoretimeout is false.
      */
     public static function updateApt(bool $ignoreTimeout=false):bool{
-        if(time() - self::$lastAptUpdate > 3600 && !$ignoreTimeout){
+        if(!$ignoreTimeout && (time() - self::$lastAptUpdate) < 3600){
             return true;
         }
 
@@ -728,7 +774,39 @@ class windowscmd{
         $a = preg_replace('/(\\\\+)$/', '$1$1', $a);    // double trailing backslashes
         return '"' . $a . '"';
     }
+    /**
+     * Adds a folder to the user PATH (affects new processes) and to this process's PATH (affects this run and its exec children).
+     * Skips folders already there, so calling it more than once is safe.
+     *
+     * @param string $dir The folder to add.
+     * @return boolean Whether the user PATH was updated or already had the folder.
+     */
+    public static function addToUserPath(string $dir):bool{
+        $dir = rtrim($dir, '\\/');
 
+        // Sent as -EncodedCommand so quotes in the path (e.g. a username with an apostrophe) can't break it.
+        $ps = '$d = ' . self::psQuote($dir) . "\n" . <<<'PS'
+$p = [string][Environment]::GetEnvironmentVariable('Path', 'User')
+if(($p -split ';') -notcontains $d){
+    [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d).TrimStart(';'), 'User')
+}
+PS;
+        exec('powershell -NoProfile -NonInteractive -EncodedCommand ' . base64_encode(iconv('UTF-8', 'UTF-16LE', $ps)), $_, $code);
+        if($code !== 0){
+            mklog0(3, "Failed to add $dir to user PATH (powershell exit $code)");
+            return false;
+        }
+
+        $current = getenv('PATH') ?: '';
+        if(!in_array(strtolower($dir), array_map(fn($p) => strtolower(rtrim($p, '\\/')), explode(';', $current)), true)){
+            if(!putenv('PATH=' . rtrim($current, ';') . ';' . $dir)){
+                mklog0(2, "Added $dir to user PATH but could not update this process, please restart PHP-CLI to see changes");
+            }
+        }
+
+        mklog0(1, "Added $dir to user PATH");
+        return true;
+    }
     /**
      * Start $exe elevated (triggers UAC) and waits for the exe to exit.
      * @param string $exe 
@@ -747,7 +825,6 @@ class windowscmd{
         passthru("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded", $code);
         return $code;
     }
-
     /**
      * Quotes a string.
      * @param string $s The string to be quoted.

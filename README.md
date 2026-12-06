@@ -4,8 +4,6 @@ PHP-CLI is a command line application that can have packages installed into it.
 See https://www.tomgriffiths.net/php-cli/docs/namespace-none.html for code docs.
 
 # Notices
-You are able to edit the code but I am not responsible if it breaks after doing so. This software comes as is. There is no warranty.
-
 All file referances in this documentation are from the base path that the program was installed to, some file paths may change if the user has specified a new path.
 
 If you find any issues with the software please email email@tomgriffiths.net with the details of the issue.
@@ -30,7 +28,7 @@ Anything that uses services or installs an application or manages other processe
 # Arguments
 The program can accept basic command line arguments, these arguments can be set when executing the cli.php script.
 
-e.g. php\php.exe cli.php [arg1] [arg1 value] [arg2] [arg2 value]
+e.g. php cli.php [arg1] [arg1 value] [arg2] [arg2 value]
 The program can also accept arguments set in cli.php with the fileArguments variables at the top of the file.
 
 ```php

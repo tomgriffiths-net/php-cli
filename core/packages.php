@@ -109,39 +109,6 @@ class pkgmgr{
                 mklog(3,'Failed to create packages directory');
             }
         }
-
-        if(!is_file("packages/.updated")){
-            mklog(1, "Updating package info format");
-            foreach(glob('packages/*/information.json') ?? [] as $infoFile){
-                $oldInfo = json::readFile($infoFile);
-                if(!is_array($oldInfo)){
-                    mklog(2, "Failed to read file $infoFile");
-                    continue;
-                }
-
-                $newInfo = [
-                    'id' => $oldInfo['id_name'],
-                    'name' => $oldInfo['name'],
-                    'version' => "1." . $oldInfo['version'] . ".0",
-                    'author' => $oldInfo['author'],
-                    'description' => $oldInfo['description'],
-                    'operatingSystems' => ["windows"],
-                    'dependencies' => []
-                ];
-                foreach($oldInfo['dependencies'] as $dependencyId => $dependencyVersion){
-                    $newInfo['dependencies'][] = [
-                        "id" => $dependencyId,
-                        "min" => "1." . $dependencyVersion . ".0"
-                    ];
-                }
-
-                if(!json::writeFile($infoFile, $newInfo, true)){
-                    mklog(2, "Failed to write filr $infoFile");
-                    continue;
-                }
-            }
-            files::mkFile("packages/.updated", "1");
-        }
         
         foreach(glob('packages/*') ?? [] as $dir){
             $package = basename($dir);
@@ -192,7 +159,7 @@ class pkgmgr{
         }
         if(isset($info['minPhpVersion'])){
             if(version_compare(phpversion(), $info['minPhpVersion'], "<")){
-                mklog(3, "Failed to load package $packageId because it requires PHP-CLI version " . $info['minPhpVersion'] . " or higher");
+                mklog(3, "Failed to load package $packageId because it requires PHP version " . $info['minPhpVersion'] . " or higher");
                 return false;
             }
         }

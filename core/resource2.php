@@ -124,6 +124,60 @@ class cli_formatter{
  */
 class cmd{
     /**
+     * Find a command on PATH.
+     * @param string $name The name of the command.
+     * @return null|string Returns the absolute path to the command on success or null on failure.
+     */
+    public static function which(string $name):?string{
+        if(!preg_match('/^[\w.+-]+$/', $name)){
+            return null;
+        }
+        $win = PHP_OS_FAMILY === 'Windows';
+        exec(($win ? 'where ' : 'command -v ') . $name . ($win ? ' 2>nul' : ' 2>/dev/null'), $out, $code);
+        $first = trim($out[0] ?? '');
+        return ($code === 0 && $first !== '') ? $first : null;
+    }
+    /**
+     * Makes an executable callable by name from any new process, on Windows and Linux.
+     * Windows: adds the executable's folder to the user PATH. Linux: links it into /usr/local/bin (needs root or sudo).
+     * Does nothing if the command already works.
+     *
+     * @param string $exe The full path of the executable.
+     * @param string|null $as The command name, defaults to the file name without extension. Linux only, for a different name (e.g. 7zz as 7z).
+     * @return boolean Whether the command can be run by name now.
+     */
+    public static function addToPath(string $exe, ?string $as=null):bool{
+        $fileName = pathinfo($exe, PATHINFO_FILENAME);
+        $name = $as ?? $fileName;
+
+        if(self::which($name)){
+            return true;
+        }
+        if(!is_file($exe)){
+            mklog(3, "Cannot add $exe to PATH: file not found");
+            return false;
+        }
+
+        if(PHP_OS_FAMILY === 'Windows'){
+            if(strcasecmp($name, $fileName) !== 0){
+                mklog(3, "Cannot add $exe to PATH as $name: Windows uses the file name");
+                return false;
+            }
+            if(!windowscmd::addToUserPath(dirname($exe))){
+                return false;
+            }
+        }
+        elseif(!linuxcmd::linkToPath($exe, $name)){
+            return false;
+        }
+
+        if(!self::which($name)){
+            mklog(3, "Added $exe to PATH but $name still cannot be found");
+            return false;
+        }
+        return true;
+    }
+    /**
      * Runs a command in a new terminal window.
      * Windows: new cmd window. Linux desktop: first terminal emulator found.
      * WSL: new Windows console window running the current distro, via Windows interop.
