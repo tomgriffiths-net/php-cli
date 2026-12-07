@@ -797,6 +797,38 @@ class files{
         return $return;
     }
     /**
+     * Deletes a folder and everything in it. Links inside it are removed without following them, so nothing outside it is touched.
+     *
+     * @param string $path The folder to delete.
+     * @return boolean Whether the folder is gone.
+     */
+    public static function deleteFolder(string $path):bool{
+        if(!file_exists($path) && !is_link($path)){
+            return true;
+        }
+        if(is_link($path) || !is_dir($path)){
+            mklog(2, "Not deleting $path: it is not a folder");
+            return false;
+        }
+
+        $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+        foreach($items as $item){
+            $itemPath = $item->getPathname();
+            // Folders, and links to folders on Windows, need rmdir. Files and other links need unlink.
+            $isFolder = $item->isDir() && (!$item->isLink() || PHP_OS_FAMILY === 'Windows');
+            if(!($isFolder ? @rmdir($itemPath) : @unlink($itemPath))){
+                mklog(2, "Failed to delete $itemPath");
+                return false;
+            }
+        }
+
+        if(!@rmdir($path)){
+            mklog(2, "Failed to delete $path");
+            return false;
+        }
+        return true;
+    }
+    /**
      * @deprecated
      * Use dirname instead.
      *

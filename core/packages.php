@@ -336,7 +336,7 @@ class pkgmgr{
 
         if($packageId !== "php_cli"){
             if(is_dir('packages/' . $packageId . '/files')){
-                if(!cmd::run('rmdir "packages/' . $packageId . '/files" /S /Q')){
+                if(!files::deleteFolder('packages/' . $packageId . '/files')){
                     mklog(2, "Failed to remove old files directory for package $packageId");
                 }
             }
