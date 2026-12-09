@@ -8,6 +8,7 @@ class pkgmgr{
     private static $packageCount = 0;
     private static $packageInitCount = 0;
     private static $packages = [];
+    private static $preloadedClasses = [];
     private static $curlHandle = null;
     private static $authenticated = null;
 
@@ -105,6 +106,8 @@ class pkgmgr{
      * @internal
      */
     public static function init():void{
+        self::$preloadedClasses = get_declared_classes();
+
         if(!is_dir('packages')){
             if(!mkdir('packages',0777,true)){
                 mklog(3,'Failed to create packages directory');
@@ -135,7 +138,7 @@ class pkgmgr{
             return false;
         }
         
-        if(in_array($packageId, PHP_CLI_PRELOAD_PKGS) || $packageId === "php_cli"){
+        if(in_array($packageId, self::$preloadedClasses) || $packageId === "php_cli"){
             return true;
         }
 
@@ -187,7 +190,7 @@ class pkgmgr{
         }
 
         foreach($info['dependencies'] as $dependency){
-            if(in_array($dependency['id'], PHP_CLI_PRELOAD_PKGS) || $dependency['id'] === "php_cli"){
+            if(in_array($dependency['id'], self::$preloadedClasses) || $dependency['id'] === "php_cli"){
                 continue;
             }
 
@@ -455,7 +458,7 @@ class pkgmgr{
             return null;
         }
 
-        if(in_array($packageId, PHP_CLI_PRELOAD_PKGS) || $packageId === "php_cli"){
+        if(in_array($packageId, self::$preloadedClasses) || $packageId === "php_cli"){
             return [];
         }
 
@@ -486,7 +489,7 @@ class pkgmgr{
                 }
             }
             $dependency = trim(substr($dependency,1));
-            if(!in_array($dependency, PHP_CLI_PRELOAD_PKGS) && $dependency !== "php_cli" && is_file('packages/' . $dependency . '/main.php')){
+            if(!in_array($dependency, self::$preloadedClasses) && $dependency !== "php_cli" && is_file('packages/' . $dependency . '/main.php')){
                 $leftfromdependency = 1;
                 $makedependency = true;
                 while(true){

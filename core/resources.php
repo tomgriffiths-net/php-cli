@@ -779,39 +779,6 @@ class windowscmd{
         return '"' . $a . '"';
     }
     /**
-     * Adds a folder to the user PATH (affects new processes) and to this process's PATH (affects this run and its exec children).
-     * Skips folders already there, so calling it more than once is safe.
-     *
-     * @param string $dir The folder to add.
-     * @return boolean Whether the user PATH was updated or already had the folder.
-     */
-    public static function addToUserPath(string $dir):bool{
-        $dir = rtrim($dir, '\\/');
-
-        // Sent as -EncodedCommand so quotes in the path (e.g. a username with an apostrophe) can't break it.
-        $ps = '$d = ' . self::psQuote($dir) . "\n" . <<<'PS'
-$p = [string][Environment]::GetEnvironmentVariable('Path', 'User')
-if(($p -split ';') -notcontains $d){
-    [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';' + $d).TrimStart(';'), 'User')
-}
-PS;
-        exec('powershell -NoProfile -NonInteractive -EncodedCommand ' . base64_encode(iconv('UTF-8', 'UTF-16LE', $ps)), $_, $code);
-        if($code !== 0){
-            mklog(3, "Failed to add $dir to user PATH (powershell exit $code)");
-            return false;
-        }
-
-        $current = getenv('PATH') ?: '';
-        if(!in_array(strtolower($dir), array_map(fn($p) => strtolower(rtrim($p, '\\/')), explode(';', $current)), true)){
-            if(!putenv('PATH=' . rtrim($current, ';') . ';' . $dir)){
-                mklog(2, "Added $dir to user PATH but could not update this process, please restart PHP-CLI to see changes");
-            }
-        }
-
-        mklog(1, "Added $dir to user PATH");
-        return true;
-    }
-    /**
      * Start $exe elevated (triggers UAC) and waits for the exe to exit.
      * @param string $exe 
      * @param array $args 
@@ -836,6 +803,69 @@ PS;
      */
     public static function psQuote(string $s):string{
         return "'" . str_replace("'", "''", $s) . "'";
+    }
+    /**
+     * Adds a folder to the current user's PATH (HKCU\Environment\Path) and to this process's PATH.
+     * Keeps the registry value as REG_EXPAND_SZ so entries like %USERPROFILE%\... keep working, skips folders already in it
+     * (compared after expanding variables, ignoring case and trailing slashes), and tells Windows so newly started programs see it.
+     * Terminals that are already open need restarting.
+     *
+     * @param string $dir The folder to add.
+     * @param bool $prepend Put it at the front of PATH instead of the end.
+     * @return bool Whether the folder is in the user PATH now (added or already there).
+     */
+    public static function addToUserPath(string $dir, bool $prepend=false):bool{
+        $dir = rtrim(trim($dir), '\\/');
+        // A ; would split it into two PATH entries, and " can't appear in a Windows path.
+        if($dir === '' || strpbrk($dir, ';"') !== false){
+            mklog(2, "Not adding '$dir' to user PATH: it is empty or contains ; or \"");
+            return false;
+        }
+
+        // Sent as -EncodedCommand so quotes in the path (e.g. a username with an apostrophe) can't break it.
+        $ps = '$dir = ' . self::psQuote($dir) . "\n" . '$prepend = ' . ($prepend ? '$true' : '$false') . "\n" . <<<'PS'
+$ErrorActionPreference = 'Stop'
+$norm = { param($p) [Environment]::ExpandEnvironmentVariables($p).Trim().TrimEnd('\', '/').ToLowerInvariant() }
+# The registry is read and written directly: [Environment]::SetEnvironmentVariable would expand %VARIABLES% and save PATH as REG_SZ.
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$exists = $false
+try {
+    $current = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $parts = @($current -split ';' | Where-Object { $_.Trim() -ne '' })
+    $target = & $norm $dir
+    foreach ($p in $parts) { if ((& $norm $p) -eq $target) { $exists = $true; break } }
+    if (-not $exists) {
+        if ($prepend) { $parts = @($dir) + $parts } else { $parts = $parts + @($dir) }
+        $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    }
+} finally { $key.Close() }
+if ($exists) { 'EXISTS' } else {
+    # Writing the registry directly doesn't tell Windows. Setting and removing a throwaway variable this way does,
+    # so programs started afterwards (e.g. from Explorer) get the new PATH.
+    $tmp = 'PHP_CLI_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
+    [Environment]::SetEnvironmentVariable($tmp, '1', 'User')
+    [Environment]::SetEnvironmentVariable($tmp, $null, 'User')
+    'ADDED'
+}
+PS;
+        exec('powershell -NoProfile -NonInteractive -EncodedCommand ' . base64_encode(iconv('UTF-8', 'UTF-16LE', $ps)), $out, $code);
+        $out = array_map('trim', $out);
+        if($code !== 0 || (!in_array('EXISTS', $out, true) && !in_array('ADDED', $out, true))){
+            mklog(3, "Failed to add $dir to user PATH (powershell exit $code)");
+            return false;
+        }
+
+        // This process too, so anything PHP-CLI starts from now on sees it.
+        $current = rtrim((string) getenv('PATH'), ';');
+        $entries = array_map(fn($p) => strtolower(rtrim(trim($p), '\\/')), explode(';', $current));
+        if(!in_array(strtolower($dir), $entries, true)){
+            if(!putenv('PATH=' . ($prepend ? $dir . ';' . $current : $current . ';' . $dir))){
+                mklog(2, "Added $dir to user PATH but could not update this process, please restart PHP-CLI to see changes");
+            }
+        }
+
+        mklog(in_array('EXISTS', $out, true) ? 0 : 1, (in_array('EXISTS', $out, true) ? "$dir is already in" : "Added $dir to") . " user PATH");
+        return true;
     }
 }
 /**
@@ -1959,31 +1989,52 @@ class files{
         return $return;
     }
     /**
-     * Deletes a folder and everything in it. Links inside it are removed without following them, so nothing outside it is touched.
+     * Deletes a folder and everything in it. Links are removed without following them, so nothing outside the folder is touched.
      *
      * @param string $path The folder to delete.
-     * @return boolean Whether the folder is gone.
+     * @return boolean Whether the folder is gone (or never existed).
      */
     public static function deleteFolder(string $path):bool{
         if(!file_exists($path) && !is_link($path)){
             return true;
         }
-        if(is_link($path) || !is_dir($path)){
-            mklog(2, "Not deleting $path: it is not a folder");
+        if(!is_dir($path)){
+            mklog(2, "Not deleting $path: it is a file, not a folder");
+            return false;
+        }
+        // A link to a folder: remove just the link, never what it points to. Folder links need unlink on Linux and rmdir on Windows.
+        if(is_link($path)){
+            if(@unlink($path) || @rmdir($path)){
+                return true;
+            }
+            mklog(2, "Failed to delete link $path");
             return false;
         }
 
-        $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
-        foreach($items as $item){
-            $itemPath = $item->getPathname();
-            // Folders, and links to folders on Windows, need rmdir. Files and other links need unlink.
-            $isFolder = $item->isDir() && (!$item->isLink() || PHP_OS_FAMILY === 'Windows');
-            if(!($isFolder ? @rmdir($itemPath) : @unlink($itemPath))){
-                mklog(2, "Failed to delete $itemPath");
-                return false;
+        $windows = PHP_OS_FAMILY === 'Windows';
+        try{
+            $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+            foreach($items as $item){
+                $itemPath = $item->getPathname();
+                if($windows){
+                    @chmod($itemPath, 0777); // clears the read-only flag, which stops Windows deleting a file
+                }
+                $ok = ($item->isDir() && !$item->isLink()) ? @rmdir($itemPath) : (@unlink($itemPath) || @rmdir($itemPath));
+                if(!$ok){
+                    mklog(2, "Failed to delete $itemPath");
+                    return false;
+                }
             }
         }
+        catch(UnexpectedValueException $e){
+            // A folder inside couldn't be opened, e.g. access denied.
+            mklog(2, "Failed to delete $path: " . $e->getMessage());
+            return false;
+        }
 
+        if($windows){
+            @chmod($path, 0777);
+        }
         if(!@rmdir($path)){
             mklog(2, "Failed to delete $path");
             return false;
