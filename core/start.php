@@ -18,6 +18,9 @@ if(!in_array(PHP_OS_FAMILY, ['Windows','Linux'])){
     exit;
 }
 
+echo "Loading resources.\n";
+require_once 'resources.php';
+
 //Logs setup
 if(!is_dir('logs')){
     if(!mkdir('logs',0777)){
@@ -29,12 +32,6 @@ if(is_file('logs/latest.log')){
         echo "Warning: Unable to delete old latest.log\n";
     }
 }
-
-mklog(1,'Starting');
-
-mklog(1,'Loading resources');
-require_once 'resource2.php';
-require_once 'info.php';
 
 //Start args
 
@@ -150,129 +147,3 @@ settings::init();
 echo "\033]0;PHP-CLI: " . getcwd() . "\007";
 
 require_once 'main.php';
-
-/**
- * Makes a log entry and displays it to the user.
- *
- * @param integer $type Severity from 0 to 3 (inclusive) where 0 is for verbose messages, 1 is general, 2 is warning, and 3 is error.
- * Error logs can pause the program for an amount of time in seconds if the sleep-on-error argument is above 0.
- * @param string $message The message to be logged.
- * @param string $formattedMessage Optionally a formatted version of the message that will be printed instead of the original message.
- * The original message will still be saved.
- * @return void If mklog has an issue it will shout at the user.
- */
-function mklog(int|string $type, string $message, string|bool $formattedMessage=''):void{
-    //Convert old to new format if detected
-    if(!is_int($type)){
-        mklog(0, 'The following log used an outdated version of mklog()');
-
-        $type = substr(strtolower($type), 0, 1);
-
-        if($type === "e"){$type = 3;}
-        elseif($type === "w"){$type = 2;}
-        else{$type = 1;}
-
-        if($formattedMessage === true){
-            $type = 0;
-        }
-    }
-
-    if(!is_string($formattedMessage)){
-        $formattedMessage = '';
-    }
-
-    //
-
-    $type = min(max($type,0),3);
-
-    $verboseloggingsetting = verboseLogging();
-
-    if($type || $verboseloggingsetting){
-
-        $prefix = date("Y-m-d_H:i:s:") . substr(floor(microtime(true)*1000), -3) . ": " . ["Verbose","General","Warning","Error"][$type] . ": ";
-
-        $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 2);
-        if(isset($trace[1]['class'])){
-            $prefix .= $trace[1]['class'] . ': ';
-        }
-
-        $cliFormatterExists = class_exists('cli_formatter');
-
-        //Display log
-        $colour = "normal";
-        if($type && $verboseloggingsetting){
-            $colour = "light_green";
-        }
-        if($type === 2){$colour = "yellow";}
-        if($type === 3){$colour = "red";}
-
-        if(!empty($formattedMessage)){
-            echo $prefix . $formattedMessage . "\n";
-        }
-        elseif($colour !== "normal" && $cliFormatterExists){
-            echo cli_formatter::formatLine($prefix . $message, $colour);
-        }
-        else{
-            echo $prefix . $message . "\n";
-        }
-
-        //Write files
-        $stream = fopen('logs/latest.log','a');
-        if(!$stream){
-            echo "Error: Unable to open latest.log\n";
-        }
-        elseif(!fwrite($stream, $prefix . $message . "\n")){
-            echo "Error: Unable to write to latest.log\n";
-        }
-        elseif(!fclose($stream)){
-            echo "Error: Unable to save latest.log\n";
-        }
-
-        $stream = fopen('logs/log-' . date("Y-m") . '.txt','a');
-        if(!$stream){
-            echo "Error: Unable to open logs file\n";
-        }
-        elseif(!fwrite($stream, $prefix . $message . "\n")){
-            echo "Error: Unable to write to logs file\n";
-        }
-        elseif(!fclose($stream)){
-            echo "Error: Unable to save logs file\n";
-        }
-    }
-
-    if($type === 3){
-        if(isset($cliFormatterExists) && $cliFormatterExists){
-            cli_formatter::ding();
-        }
-        if($GLOBALS['arguments']['sleep-on-error'] > 0){
-            sleep($GLOBALS['arguments']['sleep-on-error']);
-        }
-    }
-}
-/**
- * Gets weather verbose-logging is enabled.
- *
- * @return boolean Weather verbose-logging is enabled.
- */
-function verboseLogging():bool{
-    if(isset($GLOBALS['arguments']['verbose-logging'])){
-        if($GLOBALS['arguments']['verbose-logging']){
-            return true;
-        }
-    }
-    if(isset($GLOBALS['fileArguments']['verbose-logging'])){
-        if($GLOBALS['fileArguments']['verbose-logging']){
-            return true;
-        }
-    }
-    return false;
-}
-/**
- * Returns a shell ready arguments string to preserve start arguments when restarting the program.
- *
- * @return string The shell escaped arguments.
- */
-function argsString():string{
-    global $argv;
-    return implode(' ', array_map('escapeshellarg', array_slice($argv, 1)));
-}

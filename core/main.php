@@ -93,14 +93,14 @@ class cli{
                 $return = true;
                 $commandReturn = null;
                 try{
-                    $baseCommand::command($line);
+                    $commandReturn = $baseCommand::command($line);
                 }
                 catch(Throwable $throwable){
                     mklog(3,"Something went wrong while trying to run: " . $baseCommand . " " . $line . " (" . substr($throwable,0,strpos($throwable,"\n")) . ")");
                     $return = false;
                 }
 
-                if(is_bool($commandReturn) && $commandReturn === false){
+                if($commandReturn === false){
                     mklog(3, "The packages command handler reported an error");
                     $return = false;
                 }
@@ -227,6 +227,10 @@ class cli{
             }
         }
         else{
+            if(user_input::inputEnded()){
+                mklog(1, 'No more input, exiting');
+                exit;
+            }
             $line = user_input::await();
         }
 

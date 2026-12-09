@@ -28,40 +28,40 @@ if(!in_array(PHP_OS_FAMILY, ['Windows','Linux'])){
     exit(1);
 }
 
-require_once 'resource1.php';
+require_once 'resources.php';
 
 $iniSettingsSet = inimgmt::doesSettingsMatch($settings);
 $extensionsLoaded = extensions::areLoaded($extensions);
 
 $currentCaPath = ini_get("curl.cainfo");
-$caInstalled = !empty($currentCaPath) && is_file($currentCaPath);
+$caInstalled = (PHP_OS_FAMILY === 'Linux') || (!empty($currentCaPath) && is_file($currentCaPath));
 
 if(!$iniSettingsSet || !$extensionsLoaded || !$caInstalled){
 
     $iniPath = inimgmt::iniPath();
     if(!is_string($iniPath)){
-        mklog0(3, "Failed to get the path of the loaded php.ini file");
+        mklog(3, "Failed to get the path of the loaded php.ini file");
         exit(1);
     }
 
     if(!is_writable($iniPath)){
         if(is_admin::check()){
-            mklog0(3, "The loaded php.ini file is not editable even with admin/root privileges");
+            mklog(3, "The loaded php.ini file is not editable even with admin/root privileges");
             exit(1);
         }
 
-        mklog0(2, "The loaded php.ini file is not editable, retrying as admin/root");
+        mklog(2, "The loaded php.ini file is not editable, retrying as admin/root");
         sleep(1);
 
         if(PHP_OS_FAMILY === 'Windows'){
-            $exitCode = windowscmd::runElevated("php", ["core/updateini.php"]);
+            $exitCode = windowscmd::runElevated(PHP_BINARY, [__FILE__]);
         }
         else{
-            $exitCode = linuxcmd::sudo('php core/updateini.php');
+            $exitCode = linuxcmd::sudo(cmd::arg(PHP_BINARY) . ' ' . cmd::arg(__FILE__));
         }
 
         if($exitCode){
-            mklog0(3, "Failed to run as admin/root");
+            mklog(3, "Failed to run as admin/root");
             exit(1);
         }
 
@@ -70,7 +70,7 @@ if(!$iniSettingsSet || !$extensionsLoaded || !$caInstalled){
 
     if(!$iniSettingsSet){
         if(!inimgmt::setIniSettings($settings)){
-            mklog0(3, "Failed to set recommended php.ini settings");
+            mklog(3, "Failed to set recommended php.ini settings");
             exit(1);
         }
     }
@@ -78,7 +78,7 @@ if(!$iniSettingsSet || !$extensionsLoaded || !$caInstalled){
     if(!$extensionsLoaded){
         foreach($extensions as $extension){
             if(!extensions::setEnabled($extension, true, true)){
-                mklog0(3, "Failed to enable extension $extension");
+                mklog(3, "Failed to enable extension $extension");
                 exit(1);
             }
         }
@@ -89,12 +89,12 @@ if(!$iniSettingsSet || !$extensionsLoaded || !$caInstalled){
         if(!file_exists($caBundlePath)){
             echo "Downloading curl CA bundle...\n";
             if(!downloadCaBundle($caBundlePath)){
-                mklog0(2, "Could not download a CA bundle. Please install manually from https://curl.se/ca/cacert.pem to $caBundlePath");
+                mklog(2, "Could not download a CA bundle. Please install manually from https://curl.se/ca/cacert.pem to $caBundlePath");
                 exit(1);
             }
         }
         if(!inimgmt::setIniSettings(["curl.cainfo" => $caBundlePath])){
-            mklog0(2, "Failed to update ini file with curl ca bundle");
+            mklog(2, "Failed to update ini file with curl ca bundle");
             exit(1);
         }
     }

@@ -16,8 +16,9 @@ class pkgmgr{
      */
     public static function command(string $line):void{
         $command = cli::parseLine($line);
+        $action = $command['args'][0] ?? '';
 
-        if($command['args'][0] === "list"){
+        if($action === "list"){
             $columnNames["Package ID"] = 25;
             $columnNames["Package Name"] = 35;
             $columnNames["Version"] = 8;
@@ -51,7 +52,7 @@ class pkgmgr{
             }
             echo commandline_list::table($columnNames,$rowsData);
         }
-        elseif($command['args'][0] === "install"){
+        elseif($action === "install"){
             array_shift($command['args']);
             if(empty($command['args'])){
                 echo "Package id not specified\n";
@@ -73,13 +74,13 @@ class pkgmgr{
                 }
             }
         }
-        elseif($command['args'][0] === "update"){
+        elseif($action === "update"){
             array_shift($command['args']);
             if(!self::updatePackages($command['args'])){
                 echo "Failed to update all packages\n";
             }
         }
-        elseif($command['args'][0] === "login"){
+        elseif($action === "login"){
             if(!isset($command['args'][1])){
                 echo "Username not specified\n";
                 return;
@@ -97,7 +98,7 @@ class pkgmgr{
             echo "Authenticated\n";
         }
         else{
-            echo "Command not found\n";
+            echo "Usage: pkgmgr list [-desc] [-deps] | install <package>[-version] [-overwrite] | update [package ...] | login <username> <password>\n";
         }
     }
     /**
@@ -110,7 +111,7 @@ class pkgmgr{
             }
         }
         
-        foreach(glob('packages/*') ?? [] as $dir){
+        foreach(glob('packages/*', GLOB_ONLYDIR) ?: [] as $dir){
             $package = basename($dir);
             if(!class_exists($package)){//Other packages may have loaded package as a dependency
                 if(!self::loadPackage($package)){
@@ -262,7 +263,7 @@ class pkgmgr{
      * Downloads a package.
      *
      * @param string $packageId The id of the package to download.
-     * @param integer|boolean $version The version to download or false, which makes it download the latest version.
+     * @param string|null $version The version to download or false, which makes it download the latest version.
      * @param boolean $getDependencies Weather to also download the packages dependencies.
      * @param boolean $load Weather to load the package after it has been downloaded.
      * @return boolean Indicates success.
@@ -281,7 +282,7 @@ class pkgmgr{
             }
             $version = $mainInfo['latestVersion']['version'];
         }
-        
+
         if(!self::isValidVersion($version)){
             mklog(2, "Invalid package version $version");
             return false;
@@ -294,7 +295,7 @@ class pkgmgr{
                 return true;
             }
         }
-        
+
         $info = self::packageVersionInfo($packageId, $version);
         if(!is_array($info)){
             mklog(3, "Failed to get version info for package $packageId-$version");
@@ -309,18 +310,34 @@ class pkgmgr{
             return false;
         }
 
+        // Check the whole zip before anything changes: no dependencies are installed and no old files are deleted for a bad download.
         $zip = new ZipArchive;
-        $result = $zip->open($downloadFile);
-        if($result !== true){
+        // CHECKCONS refuses zips that are cut off or structurally broken.
+        if($zip->open($downloadFile, ZipArchive::CHECKCONS) !== true){
             mklog(3, "Failed to download a valid zip file for package $packageId-$version");
+            @unlink($downloadFile);
             return false;
         }
-        $zip->close();
+
+        if(!self::isZipIntact($zip)){
+            mklog(3, "The $packageId-$version zip file is damaged, not installing it");
+            $zip->close();
+            @unlink($downloadFile);
+            return false;
+        }
+
+        // Only delete the running core (below) when the zip really contains a new one.
+        if($packageId === "php_cli" && ($zip->locateName('cli.php') === false || $zip->locateName('core/start.php') === false)){
+            mklog(3, "The php_cli-$version zip does not contain PHP-CLI, not updating");
+            $zip->close();
+            @unlink($downloadFile);
+            return false;
+        }
 
         if($getDependencies){
             mklog(0, 'Downloading dependencies for package ' . $packageId);
-            
-            foreach($info['dependencies'] as $dependency){
+
+            foreach($info['dependencies'] ?? [] as $dependency){
                 $localDependencyInfo = self::localPackageInfo($dependency['id']);
                 if(is_array($localDependencyInfo)){
                     if(version_compare($localDependencyInfo['version'], $dependency['min'], ">=")){
@@ -334,7 +351,14 @@ class pkgmgr{
             }
         }
 
-        if($packageId !== "php_cli"){
+        if($packageId === "php_cli"){
+            // Removes files the new version no longer has. This run carries on with the code already in memory.
+            // If it fails part way, carry on: the extract below puts every file back.
+            if(!files::deleteFolder('core')){
+                mklog(2, "Could not remove every old core file, some may be left over");
+            }
+        }
+        else{
             if(is_dir('packages/' . $packageId . '/files')){
                 if(!files::deleteFolder('packages/' . $packageId . '/files')){
                     mklog(2, "Failed to remove old files directory for package $packageId");
@@ -345,19 +369,18 @@ class pkgmgr{
         }
 
         mklog(0, "Unpacking zip for $packageId-$version");
-        $zip = new ZipArchive;
-        $result = $zip->open($downloadFile);
-        if($result !== true){
-            mklog(3, 'Failed to open package zip file ' . $downloadFile);
-            return false;
-        }
-
         if(!$zip->extractTo(($packageId === "php_cli" ? "." : "packages/$packageId"))){
             mklog(3, "Failed to extract contents from package $packageId-$version zip file");
+            $zip->close();
             return false;
         }
 
         $zip->close();
+
+        // Before the php_cli restart below, which exits, so its download doesn't pile up in temp.
+        if(!unlink($downloadFile)){
+            mklog(0,'Unable to delete temporary download file ' . $downloadFile);
+        }
 
         if($packageId === "php_cli"){
             mklog(1, "Restarting php_cli to apply update");
@@ -370,15 +393,11 @@ class pkgmgr{
             return false;
         }
 
-        if(!unlink($downloadFile)){
-            mklog(0,'Unable to delete temporary download file ' . $downloadFile);
-        }
-
         if($load){
             mklog(1, "Loading " . $packageId);
             return self::loadPackage($packageId);
         }
-        
+
         mklog(1, 'Please restart PHP-CLI for the update to apply');
         return true;
     }
@@ -748,8 +767,7 @@ class pkgmgr{
      * @return boolean Weather the php file has valid syntax.
      */
     public static function isPhpFileSyntaxOk(string $file):bool{
-
-        $output = shell_exec("php -l " . escapeshellarg($file) . " 2>&1");
+        $output = shell_exec(cmd::arg(PHP_BINARY) . " -l " . cmd::arg($file) . " 2>&1");
 
         return str_contains($output, 'No syntax errors');
     }
@@ -801,6 +819,8 @@ class pkgmgr{
 
         curl_setopt(self::$curlHandle, CURLOPT_URL, $url);
         curl_setopt(self::$curlHandle, CURLOPT_HTTPHEADER, $extraHeaders);
+        curl_setopt(self::$curlHandle, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt(self::$curlHandle, CURLOPT_TIMEOUT, 60);
 
         if($postData !== null){
             curl_setopt(self::$curlHandle, CURLOPT_POST, true);
@@ -817,5 +837,24 @@ class pkgmgr{
         }
 
         return $response;
+    }
+    /**
+     * Checks every file in a zip can be read back. extractTo() writes damaged files without reporting an error, so this runs first.
+     */
+    private static function isZipIntact(ZipArchive $zip):bool{
+        for($i = 0; $i < $zip->numFiles; $i++){
+            $stream = $zip->getStream($zip->getNameIndex($i));
+            if($stream === false){
+                return false;
+            }
+            while(!feof($stream)){
+                if(@fread($stream, 1048576) === false){
+                    fclose($stream);
+                    return false;
+                }
+            }
+            fclose($stream);
+        }
+        return true;
     }
 }
