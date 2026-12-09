@@ -1800,7 +1800,8 @@ class downloader{
             CURLOPT_FILE => $file,
             CURLOPT_PROGRESSFUNCTION => ['downloader', 'curlProgress'],
             CURLOPT_NOPROGRESS => false,
-            CURLOPT_FAILONERROR => true
+            CURLOPT_FAILONERROR => true,
+            CURLOPT_USERAGENT => self::userAgent(),
         ]);
 
         mklog(0, "Retreiving file from " . $url);
@@ -1829,6 +1830,31 @@ class downloader{
         
         return $return;
     }
+    /**
+     * The User-Agent sent with every request, e.g. "some_api/1.1.0 PHP-CLI/2.6.0 (https://github.com/tomgriffiths-net/php-cli)".
+     * Names the package making the request and its version (when a package is making it), then PHP-CLI and a contact URL,
+     * as APIs like PaperMC's require.
+     */
+    public static function userAgent():string{
+        $agent = 'PHP-CLI/' . PHP_CLI_VERSION . ' (https://github.com/tomgriffiths-net/php-cli)';
+
+        // pkgmgr isn't loaded in updateini.php, so requests there just name PHP-CLI.
+        if(!class_exists('pkgmgr', false)){
+            return $agent;
+        }
+
+        // The nearest loaded package in the call stack is the one making the request.
+        $packages = pkgmgr::getLoadedPackages();
+        foreach(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame){
+            $class = $frame['class'] ?? null;
+            // The version check keeps odd characters from a malformed information.json out of the header.
+            if(is_string($class) && is_string($packages[$class] ?? null) && preg_match('/^[0-9A-Za-z.+-]+$/', $packages[$class]) === 1){
+                return $class . '/' . $packages[$class] . ' ' . $agent;
+            }
+        }
+        return $agent;
+    }
+
     private static function curlProgress($resource, $download_size = 0, $downloaded = 0, $upload_size = 0, $uploaded = 0):void{
         if($download_size > 0 && $downloaded > 0){
             $currentTime = microtime(true);
@@ -2451,7 +2477,7 @@ class json{
                 return false;
             }
 
-            $context = stream_context_create(["http" => ["header" => "User-Agent: PHP-CLI " . ($_SERVER['COMPUTERNAME'] ?? gethostname()) . "\r\n"]]);
+            $context = stream_context_create(["http" => ["header" => "User-Agent: " . downloader::userAgent() . "\r\n"]]);
             $json = @file_get_contents($path, false, $context);
         }
         else{
