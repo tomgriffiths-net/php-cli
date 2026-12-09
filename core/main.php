@@ -227,11 +227,12 @@ class cli{
             }
         }
         else{
-            if(user_input::inputEnded()){
+            $line = user_input::await();
+
+            if(empty($line) && user_input::inputEnded()){
                 mklog(1, 'No more input, exiting');
                 exit;
             }
-            $line = user_input::await();
         }
 
         return explode(" && ", $line);

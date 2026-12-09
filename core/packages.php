@@ -839,21 +839,34 @@ class pkgmgr{
         return $response;
     }
     /**
-     * Checks every file in a zip can be read back. extractTo() writes damaged files without reporting an error, so this runs first.
+     * Checks every file in a zip reads back with the size and CRC checksum the zip records for it.
+     * extractTo() writes damaged files without reporting an error, so this runs first.
      */
     private static function isZipIntact(ZipArchive $zip):bool{
         for($i = 0; $i < $zip->numFiles; $i++){
-            $stream = $zip->getStream($zip->getNameIndex($i));
+            $stat = $zip->statIndex($i);
+            $stream = ($stat === false) ? false : $zip->getStream($stat['name']);
             if($stream === false){
                 return false;
             }
+
+            $crc = hash_init('crc32b');
+            $size = 0;
             while(!feof($stream)){
-                if(@fread($stream, 1048576) === false){
+                $chunk = @fread($stream, 1048576);
+                if($chunk === false){
                     fclose($stream);
                     return false;
                 }
+                hash_update($crc, $chunk);
+                $size += strlen($chunk);
             }
             fclose($stream);
+
+            // Most damage doesn't cause a read error, it just gives wrong or missing bytes, which only the checksum and size show.
+            if($size !== $stat['size'] || hash_final($crc) !== sprintf('%08x', $stat['crc'])){
+                return false;
+            }
         }
         return true;
     }
