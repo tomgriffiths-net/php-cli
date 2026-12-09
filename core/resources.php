@@ -3,1193 +3,6 @@ chdir(dirname(__FILE__, 2));
 require_once 'info.php';
 
 /**
- * Extension management.
- */
-class extensions{
-    //Windows
-    /**
-     * WINDOWS ONLY - Gets an extensions zip url from pecl.php.net.
-     *
-     * @param string $extension The name of the extension on pecl.
-     * @return string|null The url on success or null on failure.
-     */
-    public static function windowsPeclUrl(string $extension):?string{
-        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
-            mklog(3, "Invalid extension name $extension");
-            return false;
-        }
-
-        if(!extension_loaded('openssl')){
-            mklog(3, "OpenSSL extension not enabled, this is needed to access pecl.php.net");
-            return false;
-        }
-
-        $version = trim(@file_get_contents("https://pecl.php.net/rest/r/$extension/stable.txt"));
-        if(!$version){
-            mklog(3, "Failed to get latest version for $extension");
-            return null;
-        }
-
-        $build    = self::buildInfo();
-        $phpVer   = self::phpVersion();
-        $arch     = PHP_INT_SIZE === 8 ? 'x64' : 'x86';
-        $filename = "php_$extension-$version-$phpVer-" . $build['ts'] . "-" . $build['vs'] . "-$arch.zip";
-        $url      = "https://windows.php.net/downloads/pecl/releases/$extension/$version/$filename";
-
-        // HEAD request to confirm the file actually exists
-        $headers = @get_headers($url);
-        if(!$headers || !str_contains($headers[0], '200')){
-            mklog(3, "Could not get compatible version for $extension");
-            return null;
-        }
-
-        return $url;
-    }
-    /**
-     * WINDOWS ONLY - Downloads and unzips a pecl.php.net extension.
-     *
-     * @param string $extension the pecl extension name.
-     * @param string|null $dest_dir The directory to unzip the extension dll to, if null the current php.ini extension_dir is used.
-     * @return boolean Weather the extension was downloaded and unzipped successfully.
-     */
-    public static function windowsInstallPeclExtension(string $extension, ?string $dest_dir=null):bool{
-        $url = self::windowsPeclUrl($extension);
-        if(!$url){
-            mklog(2, "No Windows build found for $extension matching your PHP config");
-            return false;
-        }
-
-        $dest_dir = $dest_dir ?? ini_get('extension_dir');
-        if(!$dest_dir){
-            mklog(3, 'Could not determine extension directory');
-            return false;
-        }
-
-        $filename = basename($url);
-        $tmp_zip  = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $filename;
-
-        // download zip to temp
-        mklog(1, "Downloading $filename");
-        $zip_data = file_get_contents($url);
-        if(!$zip_data){
-            mklog(3, "Failed to download $filename");
-            return false;
-        }
-        if(!file_put_contents($tmp_zip, $zip_data)){
-            mklog(3, "Failed to save $filename");
-            return false;
-        }
-
-        // extract just the dll
-        $zip = new ZipArchive();
-        if($zip->open($tmp_zip) !== true){
-            mklog(3, "Failed to open zip $tmp_zip");
-            unlink($tmp_zip);
-            return false;
-        }
-
-        $dll_name = "php_$extension.dll";
-        $dest     = rtrim($dest_dir, '\\/') . "/" . $dll_name;
-
-        if($zip->locateName($dll_name) === false){
-            mklog(3, "Could not find $dll_name in downloaded zip");
-            $zip->close();
-            unlink($tmp_zip);
-            return false;
-        }
-
-        if(!file_put_contents($dest, $zip->getFromName($dll_name))){
-            mklog(3, "Failed to save dll from downloaded zip to extension dir");
-            $zip->close();
-            unlink($tmp_zip);
-            return false;
-        }
-
-        $zip->close();
-        unlink($tmp_zip);
-
-        mklog(1, "Installed $dll_name to $dest");
-        return true;
-    }
-    //Linux
-    /**
-     * UBUNTU/LINUX ONLY - Ensures the ondrej/php apt repository is enabled.
-     *
-     * @return boolean Weather the repository is enabled.
-     */
-    public static function linuxEnsurePhpRepo():bool{
-        // Check if the ondrej/php repo is already present
-        exec("grep -rq 'ondrej/php' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null", $_, $grepExit);
-        if($grepExit === 0){
-            //grep found the apt repo exists
-            return true;
-        }
-
-        // Ensure add-apt-repository is available
-        exec("command -v add-apt-repository 2>/dev/null", $_, $cmdExit);
-        if($cmdExit !== 0){
-            mklog(1, "add-apt-repository command not found. Installing software-properties-common");
-
-            if(!linuxcmd::updateApt()){
-                mklog(2, "Failed to run apt update, package versions may be out of date, continuing");
-            }
-
-            if(!linuxcmd::aptInstall('software-properties-common')){
-                mklog(3, "Failed to install software-properties-common");
-                return false;
-            }
-        }
-
-        // Add the ondrej/php PPA
-        mklog(1, "Adding ondrej/php apt repository");
-        if(linuxcmd::sudo("LC_ALL=C.UTF-8 add-apt-repository ppa:ondrej/php -y") !== 0){
-            mklog(3, "Failed to add ondrej/php apt repository");
-            return false;
-        }
-
-        // Update apt after adding the new repo
-        if(!linuxcmd::updateApt(true)){
-            mklog(3, "Failed to update apt after adding ondrej/php repository");
-            return false;
-        }
-
-        return true;
-    }
-
-    //Both
-    /**
-     * Checks weather the extension is loaded, if the extension is not loaded it will try to enable it so it is available after a restart of PHP-CLI.
-     *
-     * @param string $extension The extension name.
-     * @return boolean Weather the extension is enabled.
-     */
-    public static function ensure(string $extension):bool{
-        if(extension_loaded($extension)){
-            return true;
-        }
-
-        self::setEnabled($extension, true);
-        return false;
-    }
-    /**
-     * Returns extension info, contains a list of builtin extensions and bundled extensions and install names for extensions where their install name is different to the extension name reported.
-     * Access the lists like this: $extensionInfo['builtin'][PHP_OS_FAMILY] or $extensionInfo['bundled'][PHP_OS_FAMILY] or $extensionInfo['installnames'][PHP_OS_FAMILY].
-     * The installnames is not a list, it is an array where the keys are the wanted extension name and the values are the extension to install that gets the original name.
-     * Only contains info for Windows (8.5 ts zip) and Linux (Ubuntu 24.04.4 LTS on php8.5 from ondrej/php), last updated on 2026-05-27.
-     *
-     * @return array The array of information about extensions.
-     */
-    public static function extensionInfo():array{
-        return [
-            'builtin' => [
-                'Linux' => [
-                    'core','date','filter','hash','json','lexbor','libxml','openssl','pcntl','pcre','random','reflection','session','sodium','spl','standard','uri','Zend OPcache','zlib'
-                ],
-                'Windows' => [
-                    'bcmath','calendar','core','ctype','date','dom','filter','hash','iconv','json','lexbor','libxml','mysqlnd','pcre','pdo','phar','random','readline','reflection','session','simplexml','spl','standard','tokenizer','uri','xml','xmlreader','xmlwriter','Zend OPcache','zlib'
-                ]
-            ],
-            'bundled' => [
-                'Linux' => [
-                    'calendar','ctype','exif','ffi','fileinfo','ftp','gettext','iconv','pdo','phar','posix','readline','shmop','sockets','sysvmsg','sysvsem','sysvshm','tokenizer'
-                ],
-                'Windows' => [
-                    'bz2','com_dotnet','curl','dba','enchant','exif','ffi','fileinfo','ftp','gd','gettext','gmp','intl','ldap','mbstring','mysqli','odbc','openssl','pdo_firebird','pdo_mysql','pdo_odbc','pdo_pgsql','pdo_sqlite','pgsql','shmop','snmp','soap','sockets','sodium','sqlite3','sysvshm','tidy','xsl','zip'
-                ]
-            ],
-            'installnames' => [
-                'Linux' => [
-                    'mysqli'     => 'mysql',
-                    'pdo_mysql'  => 'mysql',
-                    'pdo_odbc'   => 'odbc',
-                    'pdo_pgsql'  => 'pgsql',
-                    'pdo_sqlite' => 'sqlite3',
-                    'pdo_dblib'  => 'sybase',
-                    'dom'        => 'xml',
-                    'simplexml'  => 'xml',
-                    'xmlreader'  => 'xml',
-                    'xmlwriter'  => 'xml',
-                    'xsl'        => 'xml',
-                ],
-                'Windows' => []
-            ]
-        ];
-    }
-    /**
-     * Gets the build info for php, thread safety and vs version.
-     *
-     * @return array An array with build info, $buildInfo['ts'] will be "nts" or "ts" and $buildInfo['vs'] will be something like "vs17".
-     */
-    public static function buildInfo():array{
-        ob_start();
-        phpinfo(INFO_GENERAL);
-        $info = ob_get_clean();
-
-        // "PHP Extension Build => API20250925,NTS,VS17"
-        if(preg_match('/PHP Extension Build\s*=>\s*API\d+,(\w+),(VS\d+)/i', $info, $m)){
-            return [
-                'ts'  => strtolower($m[1]),  // "NTS" or "TS"
-                'vs'  => strtolower($m[2]),  // "VS17" -> "vs17"
-            ];
-        }
-
-        mklog(1, "Using fallback build info");
-
-        // fallback
-        return [
-            'ts' => ZEND_THREAD_SAFE ? 'ts' : 'nts',
-            'vs' => 'vs17',
-        ];
-    }
-    /**
-     * Checks weather some extensions are loaded.
-     *
-     * @param array $extensions A list of extension names.
-     * @return boolean Weather all the extensions are loaded.
-     */
-    public static function areLoaded(array $extensions):bool{
-        $areLoaded = true;
-
-        foreach($extensions as $extension){
-            if(!extension_loaded($extension)){
-                $areLoaded = false;
-                break;
-            }
-        }
-
-        return $areLoaded;
-    }
-    /**
-     * Returns the php major and minor version with a dot seperating them.
-     *
-     * @return string returns PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION.
-     */
-    public static function phpVersion():string{
-        return PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
-    }
-    /**
-     * Enables or disables an extension, uses phpenmod and phpdismod on ubuntu or edits the php.ini file on windows.
-     *
-     * @param string $extension The extension name.
-     * @param boolean $enabled Weather to enable or disable the extension.
-     * @param boolean $allowDownload Weather to allow downloading if enableing and not already installed.
-     * @return boolean Weather the operation was successful.
-     */
-    public static function setEnabled(string $extension, bool $enabled=true, bool $allowDownload=true):bool{
-        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
-            mklog(2, "Invalid extension name $extension");
-            return false;
-        }
-
-        if(extension_loaded($extension) && $enabled){
-            mklog(1, "Extension $extension is already enabled");
-            return true;
-        }
-
-        if(self::installed($extension)){
-            mklog(1, "Enabling extension " . $extension . (function_exists('mklog') ? ", you will need to restart PHP-CLI for the extension to become loaded" : ""));
-            if(PHP_OS_FAMILY === 'Linux'){
-                $exit = linuxcmd::sudo(($enabled ? "phpenmod " : "phpdismod ") . $extension);
-                if($exit !== 0){
-                    mklog(3, ($enabled ? "phpenmod " : "phpdismod ") . " command reported error code " . $exit);
-                    return false;
-                }
-                return true;
-            }
-            else{
-                return inimgmt::windowsEnableExtension($extension, $enabled);
-            }
-        }
-
-        if(!$enabled){//extension that is not installed to be disabled
-            return true;
-        }
-
-        if(!$allowDownload){
-            mklog(3, "Extension $extension is not installed and allowDownload is false");
-            return false;
-        }
-
-        mklog(1, "Installing extension " . $extension);
-        if(!self::install($extension)){
-            mklog(3, "Failed to install " . $extension);
-            return false;
-        }
-
-        if(!self::setEnabled($extension, true, false)){
-            mklog(3, "Failed to enable " . $extension . " after install");
-            return false;
-        }
-
-        return true;
-    }
-    /**
-     * Installs an extension using platform specific methods.
-     *
-     * @param string $extension The name of the extension.
-     * @return boolean Weather the extension is now installed.
-     */
-    public static function install(string $extension):bool{
-        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
-            mklog(2, "Invalid extension name $extension");
-            return false;
-        }
-
-        $extensionName = $extension;
-        $nicknames = self::extensionInfo()['installnames'][PHP_OS_FAMILY];
-        if(isset($nicknames[$extension])){
-            $extensionName = $nicknames[$extension];
-        }
-
-        if(PHP_OS_FAMILY === 'Linux'){
-            if(!self::linuxEnsurePhpRepo()){
-                mklog(3, "Failed to ensure the ondrej/php apt repository was enabled");
-                return false;
-            }
-
-            $package = "php" . self::phpVersion() . "-" . $extensionName;
-            if(!linuxcmd::aptInstall($package)){
-                mklog(3, "Failed to install " . $package);
-                return false;
-            }
-        }
-        else{
-            if(!self::windowsInstallPeclExtension($extensionName)){
-                mklog(3, "Failed to download pecl extension " . $extensionName);
-                return false;
-            }
-        }
-
-        return true;
-    }
-    /**
-     * Checks weather an extension is in stalled.
-     *
-     * @param string $extension The name of the extension.
-     * @return boolean Weather it is installed.
-     */
-    public static function installed(string $extension):bool{
-        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
-            mklog(2, "Invalid extension name $extension");
-            return false;
-        }
-
-        $extensionDir = ini_get('extension_dir');
-        if(PHP_OS_FAMILY === 'Linux'){
-            $extensionFile = $extension . ".so";
-        }
-        else{
-            $extensionFile = "php_" . $extension . ".dll";
-        }
-
-        return file_exists($extensionDir . "/" . $extensionFile);
-    }
-}
-/**
- * php.ini management.
- */
-class inimgmt{
-    /**
-     * Gets a list of hard coded php.ini settings when in the cli sapi. Last updated on php 8.5.
-     *
-     * @return array
-     */
-    public static function cliHardCoded():array{
-        return [
-            'html_errors',
-            'implicit_flush',
-            'max_execution_time',
-            'memory_limit',
-            'register_argc_argv',
-            'output_buffering',
-            'max_input_time',
-        ];
-    }
-    /**
-     * Goes over a list of lines and replaces the first line that starts with a specific string.
-     *
-     * @param array $lines The list of lines.
-     * @param string $starting What the line to replace starts with.
-     * @param string $replacement What to replace the line with.
-     * @return boolean Weather a line was found and replaced.
-     */
-    public static function replaceLineBeginingWith(array &$lines, string $starting, string $replacement):bool{
-        $count = strlen($starting);
-        $somethingHappened = false;
-        foreach($lines as $index => $line){
-            $line = trim($line);
-            if(empty($line)){
-                continue;
-            }
-
-            if(substr($line,0,$count) === $starting){
-                $lines[$index] = $replacement . "\n";
-                $somethingHappened = true;
-                break;
-            }
-        }
-
-        return $somethingHappened;
-    }
-    /**
-     * Checks weather some php.ini settings match expected values.
-     *
-     * @param array $expected The expected values, the keys are ini_get names and the values are compared to ini_get return.
-     * @return boolean Weather all the specified settings match.
-     */
-    public static function doesSettingsMatch(array $expected):bool{
-        $allMatch = true;
-        $cliHardCoded = inimgmt::cliHardCoded();
-
-        foreach($expected as $settingName => $settingValue){
-            if(in_array($settingName, $cliHardCoded)){
-                continue;
-            }
-
-            $iniSetting = ini_get($settingName);
-
-            if($iniSetting !== $settingValue){
-                $allMatch = false;
-                break;
-            }
-        }
-
-        return $allMatch;
-    }
-    /**
-     * Gets the loaded php.ini file, and checks existance.
-     *
-     * @return string|null The path on success or null on failure.
-     */
-    public static function iniPath():?string{
-        $iniPath = php_ini_loaded_file();
-        if(!is_string($iniPath) || !file_exists($iniPath)){
-            return null;
-        }
-        return $iniPath;
-    }
-    /**
-     * Backs up the loaded php.ini.
-     *
-     * @return boolean Weather the backup was successful.
-     */
-    public static function backupIni():bool{
-        $iniPath = self::iniPath();
-        if(!$iniPath){
-            return false;
-        }
-
-        $backupPath = $iniPath . date('.Y-m-d_H-i-s') . '.bak';
-
-        return copy($iniPath, $backupPath);
-    }
-    /**
-     * Reads the current php.ini using file() and returns the lines in a list.
-     *
-     * @param boolean $checkWriteable Weather to check if the file is writable.
-     * @return array|null The lines on success or null on failure.
-     */
-    public static function loadIni(bool $checkWriteable=true):?array{
-        $path = self::iniPath();
-        if(!$path){
-            return null;
-        }
-
-        if($checkWriteable && !is_writable($path)){
-            return null;
-        }
-
-        $lines = file($path);
-        if(!is_array($lines)){
-            return null;
-        }
-
-        return $lines;
-    }
-    /**
-     * Sets php.ini settings given a list of lines.
-     *
-     * @param array $lines The list of lines that represents a php.ini.
-     * @param array $settings An array where the keys are setting names and values are setting values, the values will need to be escaped before passing here.
-     * @return boolean Weather all the settings could be set.
-     */
-    public static function setSettingsOnLines(array &$lines, array $settings):bool{
-        $success = true;
-        foreach($settings as $settingName => $settingValue){
-            $replacement = $settingName . " = " . $settingValue;
-            if(!self::replaceLineBeginingWith($lines, $settingName, $replacement)){
-                if(!self::replaceLineBeginingWith($lines, ';' . $settingName, $replacement)){
-                    $success = false;
-                }
-            }
-        }
-        return $success;
-    }
-    /**
-     * Should only be used on windows - Edits the loaded php.ini to enable or disable extensions.
-     *
-     * @param string $extension The extension name.
-     * @param boolean $enabled Weather to enable or disable the extension.
-     * @param boolean $backupIni Weather to create a backup of the php.ini before editing.
-     * @return boolean Weather the edit was successful.
-     */
-    public static function windowsEnableExtension(string $extension, bool $enabled, bool $backupIni=true):bool{
-        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
-            mklog(2, "Invalid extension name $extension");
-            return false;
-        }
-
-        if(extension_loaded($extension) && $enabled){
-            mklog(1, "Extension $extension is already enabled");
-            return true;
-        }
-
-        $lines = self::loadIni();
-        if(!$lines){
-            mklog(2,"Failed to load php.ini");
-            return false;
-        }
-
-        $extensionLine = "extension=" . $extension;
-        $extensionLineIndex = null;
-        foreach($lines as $index => $line){
-            if(str_contains(str_replace(" ", "", $line), $extensionLine)){
-                $extensionLineIndex = $index;
-                break;
-            }
-        }
-
-        if($extensionLineIndex === null){
-            $lastExtensionIndex = count($lines)-1;
-            foreach($lines as $index => $line){
-                if(str_contains($line, "extension=")){
-                    $lastExtensionIndex = $index;
-                }
-            }
-
-            array_splice($lines, $lastExtensionIndex, 0, ["\n"]);//Adds empty line for new extension line
-            $extensionLineIndex = $lastExtensionIndex +1;
-        }
-
-        $lines[$extensionLineIndex] = ($enabled ? "" : ";") . $extensionLine . "\n";
-
-        return self::saveIni($lines, $backupIni);
-    }
-    /**
-     * Set php.ini settings.
-     *
-     * @param array $settings An array of settings, the keys are setting names and the values are setting values, the values need to be escaped before passing here.
-     * @return boolean Weather the setting changes were successful.
-     */
-    public static function setIniSettings(array $settings):bool{
-        $lines = self::loadIni();
-        if(!$lines){
-            mklog(3, "Failed to load php.ini");
-            return false;
-        }
-
-        if(!self::setSettingsOnLines($lines, $settings)){
-            mklog(3, "Failed to set ini settings");
-            return false;
-        }
-
-        if(!self::saveIni($lines)){
-            mklog(3, "Failed to save php.ini");
-            return false;
-        }
-
-        return true;
-    }
-    /**
-     * Saves lines to the current php.ini.
-     *
-     * @param array $lines The lines to replace the php.ini file with.
-     * @param boolean $backup Weather to create a backup of the php.ini before editing.
-     * @return boolean Weather the operation was successful.
-     */
-    public static function saveIni(array $lines, bool $backup=true):bool{
-        if($backup){
-            if(!self::backupIni()){
-                mklog(3, "Failed to create backup of php.ini before modification");
-                return false;
-            }
-        }
-
-        $path = self::iniPath();
-        if(!$path){
-            return false;
-        }
-
-        return file_put_contents($path, $lines) !== false;
-    }
-}
-/**
- * Finds out if PHP-CLI was started with adminstrative privileges. (Ubuntu + Windows)
- */
-class is_admin{
-    private static ?bool $state = null;
-    
-    /**
-     * Checks weather the PHP-CLI process is running as an admin. Only checks on the first call, further calls get a cached result.
-     *
-     * @return boolean Weather the process was run as admin or not.
-     */
-    public static function check():bool{
-        if(!is_bool(self::$state)){
-            mklog(0,"Checking for Administrator privilages");
-
-            if(PHP_OS_FAMILY === 'Linux'){
-                self::$state = (posix_geteuid() === 0);
-            }
-            else{
-                exec("net session >nul 2>&1", $_, $resultCode);
-                self::$state = ($resultCode === 0);
-            }
-        }
-
-        return self::$state;
-    }
-    /**
-     * Cleares the check() cache and calls check again then returns its new value.
-     *
-     * @return boolean Weather the process was run as admin or not.
-     */
-    public static function refresh():bool{
-        self::$state = null;
-        return self::check();
-    }
-}
-/**
- * Functions specifically for Ubuntu/Linux.
- */
-class linuxcmd{
-    /**
-     * @var integer The timestamp of the last apt update.
-     */
-    private static $lastAptUpdate = 0;
-
-    /**
-     * Runs a command under sudo if not root.
-     *
-     * @param string $command The command to be passed to sudo.
-     * @return integer The exit code of the command.
-     */
-    public static function sudo(string $command):int{
-        if(!is_admin::check()){
-            if(cmd::which('sudo') === null){
-                mklog(3, "Root access is needed but sudo is not installed");
-                return 127;
-            }
-            $command = 'sudo ' . $command;
-        }
-        $process = proc_open($command, [0 => STDIN, 1 => ['file','/dev/null','w'], 2 => ['file','/dev/null','w']], $pipes);
-        return is_resource($process) ? proc_close($process) : 1;
-    }
-    /**
-     * Checks if an apt package is installed.
-     *
-     * @param string $package The package name.
-     * @return boolean Weather the package is installed.
-     */
-    public static function isAptPackageInstalled(string $package):bool{
-        // dpkg-query -W alone succeeds for any package dpkg knows about, including removed ones (status "rc"), so check for "ii" (installed).
-        exec('dpkg-query -W -f ' . escapeshellarg('${db:Status-Abbrev}') . ' ' . escapeshellarg($package) . ' 2>/dev/null', $output, $exitCode);
-        return $exitCode === 0 && str_starts_with($output[0] ?? '', 'ii');
-    }
-    /**
-     * Makes a command callable by linking it into /usr/local/bin, which is on PATH for every user, shell and sudo.
-     *
-     * @param string $target The full path of the executable.
-     * @param string $name The command name to link it as.
-     * @return boolean Whether the link exists now.
-     */
-    public static function linkToPath(string $target, string $name):bool{
-        if(!preg_match('/^[\w.+-]+$/', $name)){
-            mklog(3, "Invalid command name $name");
-            return false;
-        }
-
-        $link = '/usr/local/bin/' . $name;
-        if(is_link($link) && readlink($link) === $target){
-            return true;
-        }
-        if(file_exists($link) || is_link($link)){
-            mklog(3, "Cannot link $name: $link already exists");
-            return false;
-        }
-
-        if(self::sudo('ln -s ' . escapeshellarg($target) . ' ' . escapeshellarg($link)) !== 0){
-            mklog(3, "Failed to create $link");
-            return false;
-        }
-        return true;
-    }
-    /**
-     * Attempt to install an apt package.
-     * @param string $package The name of the package.
-     * @return bool Weather the install was a success.
-     */
-    public static function aptInstall(string $package):bool{
-        if(cmd::which('apt-get') === null){
-            mklog(3, "apt is not available, please install $package with your package manager");
-            return false;
-        }
-        $command = 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ' . escapeshellarg($package);
-        if(self::sudo($command) === 0){
-            return true;
-        }
-        // Package lists can be stale or missing (fresh installs, containers), refresh and retry once.
-        return self::updateApt(true) && self::sudo($command) === 0;
-    }
-    /**
-     * Runs apt update under sudo, has a 1 hour timeout.
-     *
-     * @param boolean $ignoreTimeout Weather to ignore the timeout.
-     * @return boolean Weather the update was a success or an update was done in the last hour and ignoretimeout is false.
-     */
-    public static function updateApt(bool $ignoreTimeout=false):bool{
-        if(!$ignoreTimeout && (time() - self::$lastAptUpdate) < 3600){
-            return true;
-        }
-
-        mklog(1, "Running apt update");
-
-        if(self::sudo("apt-get update -qq") === 0){
-            self::$lastAptUpdate = time();
-            return true;
-        }
-        return false;
-    }
-}
-/**
- * Functions for windows specific things.
- */
-class windowscmd{
-    /**
-     * Quote one argument using Windows command-line rules, escape quotes and slashes.
-     * @param string $a The argument that will be quoted.
-     * @return string The quoted argument.
-     */
-    public static function processArg(string $a): string {
-        if($a !== '' && !preg_match('/[\s"]/', $a)){
-            return $a;
-        }
-        $a = preg_replace('/(\\\\*)"/', '$1$1\\"', $a); // escape quotes (and backslashes before them)
-        $a = preg_replace('/(\\\\+)$/', '$1$1', $a);    // double trailing backslashes
-        return '"' . $a . '"';
-    }
-    /**
-     * Start $exe elevated (triggers UAC) and waits for the exe to exit.
-     * @param string $exe 
-     * @param array $args 
-     * @return int The exit code of the process or 1223 (ERROR_CANCELLED) if the user clicks "No" on the UAC prompt.
-     */
-    public static function runElevated(string $exe, array $args = []): int {
-        $argStr  = implode(' ', array_map('windowscmd::processArg', $args));
-
-        $script = 'try { $p = Start-Process -FilePath ' . self::psQuote($exe)
-            . ($argStr !== '' ? ' -ArgumentList ' . self::psQuote($argStr) : '')
-            . ' -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { exit 1223 }';
-
-        // -EncodedCommand (UTF-16LE base64) avoids cmd.exe/PowerShell quoting problems entirely
-        $encoded = base64_encode(iconv('UTF-8', 'UTF-16LE', $script));
-        passthru("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded", $code);
-        return $code;
-    }
-    /**
-     * Quotes a string.
-     * @param string $s The string to be quoted.
-     * @return string The quoted string.
-     */
-    public static function psQuote(string $s):string{
-        return "'" . str_replace("'", "''", $s) . "'";
-    }
-    /**
-     * Adds a folder to the current user's PATH (HKCU\Environment\Path) and to this process's PATH.
-     * Keeps the registry value as REG_EXPAND_SZ so entries like %USERPROFILE%\... keep working, skips folders already in it
-     * (compared after expanding variables, ignoring case and trailing slashes), and tells Windows so newly started programs see it.
-     * Terminals that are already open need restarting.
-     *
-     * @param string $dir The folder to add.
-     * @param bool $prepend Put it at the front of PATH instead of the end.
-     * @return bool Whether the folder is in the user PATH now (added or already there).
-     */
-    public static function addToUserPath(string $dir, bool $prepend=false):bool{
-        $dir = rtrim(trim($dir), '\\/');
-        // A ; would split it into two PATH entries, and " can't appear in a Windows path.
-        if($dir === '' || strpbrk($dir, ';"') !== false){
-            mklog(2, "Not adding '$dir' to user PATH: it is empty or contains ; or \"");
-            return false;
-        }
-
-        // Sent as -EncodedCommand so quotes in the path (e.g. a username with an apostrophe) can't break it.
-        $ps = '$dir = ' . self::psQuote($dir) . "\n" . '$prepend = ' . ($prepend ? '$true' : '$false') . "\n" . <<<'PS'
-$ErrorActionPreference = 'Stop'
-$norm = { param($p) [Environment]::ExpandEnvironmentVariables($p).Trim().TrimEnd('\', '/').ToLowerInvariant() }
-# The registry is read and written directly: [Environment]::SetEnvironmentVariable would expand %VARIABLES% and save PATH as REG_SZ.
-$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-$exists = $false
-try {
-    $current = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $parts = @($current -split ';' | Where-Object { $_.Trim() -ne '' })
-    $target = & $norm $dir
-    foreach ($p in $parts) { if ((& $norm $p) -eq $target) { $exists = $true; break } }
-    if (-not $exists) {
-        if ($prepend) { $parts = @($dir) + $parts } else { $parts = $parts + @($dir) }
-        $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
-    }
-} finally { $key.Close() }
-if ($exists) { 'EXISTS' } else {
-    # Writing the registry directly doesn't tell Windows. Setting and removing a throwaway variable this way does,
-    # so programs started afterwards (e.g. from Explorer) get the new PATH.
-    $tmp = 'PHP_CLI_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
-    [Environment]::SetEnvironmentVariable($tmp, '1', 'User')
-    [Environment]::SetEnvironmentVariable($tmp, $null, 'User')
-    'ADDED'
-}
-PS;
-        exec('powershell -NoProfile -NonInteractive -EncodedCommand ' . base64_encode(iconv('UTF-8', 'UTF-16LE', $ps)), $out, $code);
-        $out = array_map('trim', $out);
-        if($code !== 0 || (!in_array('EXISTS', $out, true) && !in_array('ADDED', $out, true))){
-            mklog(3, "Failed to add $dir to user PATH (powershell exit $code)");
-            return false;
-        }
-
-        // This process too, so anything PHP-CLI starts from now on sees it.
-        $current = rtrim((string) getenv('PATH'), ';');
-        $entries = array_map(fn($p) => strtolower(rtrim(trim($p), '\\/')), explode(';', $current));
-        if(!in_array(strtolower($dir), $entries, true)){
-            if(!putenv('PATH=' . ($prepend ? $dir . ';' . $current : $current . ';' . $dir))){
-                mklog(2, "Added $dir to user PATH but could not update this process, please restart PHP-CLI to see changes");
-            }
-        }
-
-        mklog(in_array('EXISTS', $out, true) ? 0 : 1, (in_array('EXISTS', $out, true) ? "$dir is already in" : "Added $dir to") . " user PATH");
-        return true;
-    }
-}
-/**
- * System and environment information.
- */
-class sysenv{
-    /**
-     * Returns the full detected environment info.
-     * Cached per-request (static var) since none of this changes mid-script.
-     */
-    public static function info():array{
-        static $cache = null;
-        if(is_array($cache)){
-            return $cache;
-        }
-
-        $family = self::detectFamily();
-
-        $data = [
-            'family'      => $family,        // windows | linux | darwin | bsd | unknown
-            'distro'      => null,           // ubuntu, debian, linuxmint, kali, ... (linux only)
-            'distro_like' => [],             // e.g. ['debian'] for mint/kali - fallback matching
-            'version'     => null,           // full version: 22.04, 12, 11, 10, 23.1 ...
-            'major'       => null,           // major version only: 22, 12, 11, 10, 23 ...
-            'build'       => null,           // windows build number, if applicable
-            'arch'        => self::detectArch(),
-            'id'          => null,           // combined normalized id, e.g. "ubuntu-22"
-        ];
-
-        switch ($family) {
-            case 'windows':
-                $win = self::detectWindows();
-                $data['version'] = $win['version'];
-                $data['major']   = $win['version']; // already just "10" / "11"
-                $data['build']   = $win['build'];
-                $data['id']      = 'windows-' . $win['version'];
-                break;
-
-            case 'linux':
-                $lin = self::detectLinuxDistro();
-                $data['distro']      = $lin['id'];
-                $data['distro_like'] = $lin['id_like'];
-                $data['version']     = $lin['version'];
-                $data['major']       = $lin['major'];
-                $data['id']          = $lin['id'] . ($lin['major'] ? '-' . $lin['major'] : '');
-                break;
-
-            case 'darwin':
-                $ver = trim((string) shell_exec('sw_vers -productVersion 2>/dev/null'));
-                $ver = $ver !== '' ? $ver : php_uname('r');
-                $data['version'] = $ver;
-                $data['major']   = self::majorVersion($ver);
-                $data['id']      = 'darwin-' . $data['major'];
-                break;
-
-            default:
-                $data['id'] = 'unknown';
-        }
-
-        return $cache = $data;
-    }
-
-    /**
-     * Gets info on the terminal session php-cli is running in.
-     * Platform info (windows/linux/etc.) lives in sysenv::info().
-     * Cached per-request (static var) since none of this changes mid-script.
-     *
-     * @return array An array of booleans with string keys; desktop, headless, remote_desktop, ssh,
-     *               modern_terminal, compat_layer, wsl, tty, interactive, daemon_or_cron.
-     */
-    public static function terminalInfo():array{
-        static $cache = null;
-        if(is_array($cache)){
-            return $cache;
-        }
-
-        $family = self::info()['family'];
-
-        // Unified environment accessor
-        $env = static fn(string $key): string|false => getenv($key);
-
-        // --- Detect TTY / interactive console ---
-        // STDIN/STDOUT are only defined under the CLI SAPI
-        $hasTty = false;
-        if(defined('STDIN') && defined('STDOUT')){
-            if(function_exists('stream_isatty')){
-                $hasTty = @stream_isatty(STDIN) || @stream_isatty(STDOUT);
-            }
-            elseif(function_exists('posix_isatty')){
-                $hasTty = @posix_isatty(STDIN) || @posix_isatty(STDOUT);
-            }
-        }
-
-        // --- Shared checks ---
-        $isSSH = !empty($env('SSH_CLIENT')) || !empty($env('SSH_TTY'));
-
-        // --- Defaults ---
-        $isDesktop        = false;
-        $isRemoteDesktop  = false;
-        $isModernTerminal = false;
-        $isCompatLayer    = false;
-        $isWSL            = false;
-
-        switch ($family) {
-            case 'windows':
-                // CLIENTNAME is far more reliable than SESSIONNAME
-                // Local sessions normally report "Console"
-                // RDP sessions report remote client hostname
-                $clientName = $env('CLIENTNAME');
-                $isRemoteDesktop = !empty($clientName) && strtoupper($clientName) !== 'CONSOLE';
-
-                // If we have a TTY and are not running through SSH,
-                // assume an interactive desktop session
-                $isDesktop = $hasTty && !$isSSH;
-
-                // Modern terminal detection
-                $isModernTerminal =
-                    !empty($env('WT_SESSION')) ||      // Windows Terminal
-                    !empty($env('WT_PROFILE_ID')) ||
-                    !empty($env('ConEmuPID')) ||       // ConEmu
-                    !empty($env('TERM_PROGRAM')) ||    // VSCode/etc
-                    !empty($env('ANSICON'));
-
-                // Compatibility / subsystem layers
-                $isCompatLayer =
-                    !empty($env('MSYSTEM')) ||         // MSYS2 / Git Bash
-                    !empty($env('CYGWIN'));
-                break;
-
-            case 'linux':
-                // WSL: WSL_DISTRO_NAME / WSL_INTEROP are set for processes launched through wsl.exe.
-                // The interop file can be "WSLInterop" or "WSLInterop-late" depending on WSL version.
-                // Under WSL there is no Linux desktop - Windows owns it - so 'desktop' stays false
-                // and callers should check 'wsl' to open windows via Windows interop instead.
-                $isWSL =
-                    !empty($env('WSL_DISTRO_NAME')) ||
-                    !empty($env('WSL_INTEROP')) ||
-                    file_exists('/proc/sys/fs/binfmt_misc/WSLInterop') ||
-                    file_exists('/proc/sys/fs/binfmt_misc/WSLInterop-late');
-
-                $hasDisplay = !empty($env('DISPLAY')) || !empty($env('WAYLAND_DISPLAY'));
-
-                $hasDesktopSession =
-                    !empty($env('DESKTOP_SESSION')) ||
-                    !empty($env('XDG_CURRENT_DESKTOP')) ||
-                    !empty($env('GNOME_DESKTOP_SESSION_ID')) ||
-                    !empty($env('KDE_FULL_SESSION'));
-
-                $isDesktop = $hasDisplay && $hasDesktopSession && !$isSSH;
-
-                // Remote desktop detection
-                $isRemoteDesktop = !empty($env('XRDP_SESSION')) || !empty($env('X2GO_SESSION'));
-
-                // Modern terminal detection
-                $term        = $env('TERM');
-                $termProgram = $env('TERM_PROGRAM');
-
-                $isModernTerminal = !empty($env('VTE_VERSION')) || !empty($termProgram) ||
-                    in_array(
-                        $term,
-                        [
-                            'xterm-256color',
-                            'screen-256color',
-                            'tmux-256color',
-                            'alacritty',
-                            'wezterm',
-                        ],
-                        true
-                    );
-
-                // Wine / WSL / compatibility layers
-                $isCompatLayer = $isWSL || !empty($env('WINEPREFIX'));
-                break;
-
-            default:
-                $isDesktop = $hasTty && !$isSSH;
-        }
-
-        return $cache = [
-            // Environment type
-            'desktop'         => $isDesktop,
-            'headless'        => !$isDesktop,
-            'remote_desktop'  => $isRemoteDesktop,
-            'ssh'             => $isSSH,
-            'modern_terminal' => $isModernTerminal,
-            'compat_layer'    => $isCompatLayer,
-            'wsl'             => $isWSL,
-
-            // TTY / interactivity
-            'tty'             => $hasTty,
-            'interactive'     => $hasTty && !$isSSH,
-            'daemon_or_cron'  => !$hasTty && !$isSSH,
-        ];
-    }
-
-    /**
-     * Check compatibility against a list of allowed patterns.
-     * Supports exact ids, distro-only (no version = any version),
-     * and "*-like" family fallbacks via distro_like.
-     *
-     * Examples:
-     *   sysenv_matches(['ubuntu-22', 'ubuntu-24'])
-     *   sysenv_matches(['ubuntu'])              // any ubuntu version
-     *   sysenv_matches(['debian'])              // matches debian AND mint/kali (via id_like)
-     *   sysenv_matches(['windows-10', 'windows-11'])
-     */
-    public static function matches(array $allowed):bool{
-        $info = self::info();
-
-        foreach ($allowed as $pattern) {
-            // Exact full id match
-            if ($pattern === $info['id']) {
-                return true;
-            }
-            // Distro/family-only match (no version specified)
-            if ($info['distro'] !== null && $pattern === $info['distro']) {
-                return true;
-            }
-            if ($info['family'] !== null && $pattern === $info['family']) {
-                return true;
-            }
-            // "id_like" fallback, e.g. pattern "debian" matches Mint/Kali
-            if (in_array($pattern, $info['distro_like'], true)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public static function architecture():string{
-        return self::info()['arch'];
-    }
-
-    /** Is this a 64-bit architecture? */
-    public static function is64bit():bool{
-        return in_array(self::info()['arch'], ['x86_64', 'amd64', 'arm64', 'aarch64'], true);
-    }
-
-    private static function detectFamily():string{
-        return match (PHP_OS_FAMILY){
-            'Windows' => 'windows',
-            'Linux'   => 'linux',
-            'Darwin'  => 'darwin',
-            'BSD'     => 'bsd',
-            default   => 'unknown',
-        };
-    }
-
-    private static function detectArch():string{
-        $m = strtolower(php_uname('m'));
-        return match($m){
-            'x86_64', 'amd64', 'x64'              => 'amd64',
-            'aarch64', 'arm64'                    => 'arm64',
-            'i386', 'i486', 'i586', 'i686', 'x86' => 'x86',
-            ''                                    => 'unknown',
-            default                               => $m,
-        };
-    }
-
-    /** Extracts the major (leading numeric) component from a version string. */
-    private static function majorVersion(?string $version):?string{
-        if($version === null || $version === ''){
-            return null;
-        }
-        if(preg_match('/^(\d+)/', $version, $m)){
-            return $m[1];
-        }
-        return $version;
-    }
-
-    /**
-     * Reads /etc/os-release for machine-readable distro identity.
-     * ID = e.g. ubuntu, debian, linuxmint, kali, fedora, arch
-     * ID_LIKE = space separated fallback family, e.g. "debian" for mint/kali
-     */
-    private static function detectLinuxDistro():array{
-        $result = ['id' => 'linux', 'id_like' => [], 'version' => null, 'major' => null];
-
-        if (is_readable('/etc/os-release')) {
-            $data = parse_ini_file('/etc/os-release') ?: [];
-
-            if (!empty($data['ID'])) {
-                $result['id'] = strtolower($data['ID']);
-            }
-            if (!empty($data['ID_LIKE'])) {
-                $result['id_like'] = array_map('strtolower', explode(' ', $data['ID_LIKE']));
-            }
-            if (!empty($data['VERSION_ID'])) {
-                $result['version'] = $data['VERSION_ID'];
-                $result['major']   = self::majorVersion($data['VERSION_ID']);
-            }
-        }
-
-        return $result;
-    }
-
-    /**
-     * Windows 10 vs 11 both report kernel "10.0.x" - the only reliable
-     * signal is the build number. 22000+ = Windows 11.
-     */
-    private static function detectWindows():array{
-        $build = null;
-
-        $out = shell_exec('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentBuildNumber 2>NUL');
-        if ($out && preg_match('/CurrentBuildNumber\s+REG_SZ\s+(\d+)/i', $out, $m)) {
-            $build = (int) $m[1];
-        }
-
-        // Fallback if registry query fails for some reason
-        if ($build === null) {
-            $release = php_uname('r'); // e.g. "10.0.22631"
-            if (preg_match('/(\d+)$/', $release, $m)) {
-                $build = (int) $m[1];
-            }
-        }
-
-        $version = ($build !== null && $build >= 22000) ? '11' : '10';
-
-        return ['version' => $version, 'build' => $build];
-    }
-}
-
-/**
  * Allows formatting text in the command line.
  */
 class cli_formatter{
@@ -1868,6 +681,389 @@ class downloader{
     }
 }
 /**
+ * Extension management.
+ */
+class extensions{
+    //Windows
+    /**
+     * WINDOWS ONLY - Gets an extensions zip url from pecl.php.net.
+     *
+     * @param string $extension The name of the extension on pecl.
+     * @return string|null The url on success or null on failure.
+     */
+    public static function windowsPeclUrl(string $extension):?string{
+        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
+            mklog(3, "Invalid extension name $extension");
+            return false;
+        }
+
+        if(!extension_loaded('openssl')){
+            mklog(3, "OpenSSL extension not enabled, this is needed to access pecl.php.net");
+            return false;
+        }
+
+        $version = trim(@file_get_contents("https://pecl.php.net/rest/r/$extension/stable.txt"));
+        if(!$version){
+            mklog(3, "Failed to get latest version for $extension");
+            return null;
+        }
+
+        $build    = self::buildInfo();
+        $phpVer   = self::phpVersion();
+        $arch     = PHP_INT_SIZE === 8 ? 'x64' : 'x86';
+        $filename = "php_$extension-$version-$phpVer-" . $build['ts'] . "-" . $build['vs'] . "-$arch.zip";
+        $url      = "https://windows.php.net/downloads/pecl/releases/$extension/$version/$filename";
+
+        // HEAD request to confirm the file actually exists
+        $headers = @get_headers($url);
+        if(!$headers || !str_contains($headers[0], '200')){
+            mklog(3, "Could not get compatible version for $extension");
+            return null;
+        }
+
+        return $url;
+    }
+    /**
+     * WINDOWS ONLY - Downloads and unzips a pecl.php.net extension.
+     *
+     * @param string $extension the pecl extension name.
+     * @param string|null $dest_dir The directory to unzip the extension dll to, if null the current php.ini extension_dir is used.
+     * @return boolean Weather the extension was downloaded and unzipped successfully.
+     */
+    public static function windowsInstallPeclExtension(string $extension, ?string $dest_dir=null):bool{
+        $url = self::windowsPeclUrl($extension);
+        if(!$url){
+            mklog(2, "No Windows build found for $extension matching your PHP config");
+            return false;
+        }
+
+        $dest_dir = $dest_dir ?? ini_get('extension_dir');
+        if(!$dest_dir){
+            mklog(3, 'Could not determine extension directory');
+            return false;
+        }
+
+        $filename = basename($url);
+        $tmp_zip  = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $filename;
+
+        // download zip to temp
+        mklog(1, "Downloading $filename");
+        $zip_data = file_get_contents($url);
+        if(!$zip_data){
+            mklog(3, "Failed to download $filename");
+            return false;
+        }
+        if(!file_put_contents($tmp_zip, $zip_data)){
+            mklog(3, "Failed to save $filename");
+            return false;
+        }
+
+        // extract just the dll
+        $zip = new ZipArchive();
+        if($zip->open($tmp_zip) !== true){
+            mklog(3, "Failed to open zip $tmp_zip");
+            unlink($tmp_zip);
+            return false;
+        }
+
+        $dll_name = "php_$extension.dll";
+        $dest     = rtrim($dest_dir, '\\/') . "/" . $dll_name;
+
+        if($zip->locateName($dll_name) === false){
+            mklog(3, "Could not find $dll_name in downloaded zip");
+            $zip->close();
+            unlink($tmp_zip);
+            return false;
+        }
+
+        if(!file_put_contents($dest, $zip->getFromName($dll_name))){
+            mklog(3, "Failed to save dll from downloaded zip to extension dir");
+            $zip->close();
+            unlink($tmp_zip);
+            return false;
+        }
+
+        $zip->close();
+        unlink($tmp_zip);
+
+        mklog(1, "Installed $dll_name to $dest");
+        return true;
+    }
+    //Linux
+    /**
+     * UBUNTU/LINUX ONLY - Ensures the ondrej/php apt repository is enabled.
+     *
+     * @return boolean Weather the repository is enabled.
+     */
+    public static function linuxEnsurePhpRepo():bool{
+        // Check if the ondrej/php repo is already present
+        exec("grep -rq 'ondrej/php' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null", $_, $grepExit);
+        if($grepExit === 0){
+            //grep found the apt repo exists
+            return true;
+        }
+
+        // Ensure add-apt-repository is available
+        exec("command -v add-apt-repository 2>/dev/null", $_, $cmdExit);
+        if($cmdExit !== 0){
+            mklog(1, "add-apt-repository command not found. Installing software-properties-common");
+
+            if(!linuxcmd::updateApt()){
+                mklog(2, "Failed to run apt update, package versions may be out of date, continuing");
+            }
+
+            if(!linuxcmd::aptInstall('software-properties-common')){
+                mklog(3, "Failed to install software-properties-common");
+                return false;
+            }
+        }
+
+        // Add the ondrej/php PPA
+        mklog(1, "Adding ondrej/php apt repository");
+        if(linuxcmd::sudo("LC_ALL=C.UTF-8 add-apt-repository ppa:ondrej/php -y") !== 0){
+            mklog(3, "Failed to add ondrej/php apt repository");
+            return false;
+        }
+
+        // Update apt after adding the new repo
+        if(!linuxcmd::updateApt(true)){
+            mklog(3, "Failed to update apt after adding ondrej/php repository");
+            return false;
+        }
+
+        return true;
+    }
+
+    //Both
+    /**
+     * Checks weather the extension is loaded, if the extension is not loaded it will try to enable it so it is available after a restart of PHP-CLI.
+     *
+     * @param string $extension The extension name.
+     * @return boolean Weather the extension is enabled.
+     */
+    public static function ensure(string $extension):bool{
+        if(extension_loaded($extension)){
+            return true;
+        }
+
+        self::setEnabled($extension, true);
+        return false;
+    }
+    /**
+     * Returns extension info, contains a list of builtin extensions and bundled extensions and install names for extensions where their install name is different to the extension name reported.
+     * Access the lists like this: $extensionInfo['builtin'][PHP_OS_FAMILY] or $extensionInfo['bundled'][PHP_OS_FAMILY] or $extensionInfo['installnames'][PHP_OS_FAMILY].
+     * The installnames is not a list, it is an array where the keys are the wanted extension name and the values are the extension to install that gets the original name.
+     * Only contains info for Windows (8.5 ts zip) and Linux (Ubuntu 24.04.4 LTS on php8.5 from ondrej/php), last updated on 2026-05-27.
+     *
+     * @return array The array of information about extensions.
+     */
+    public static function extensionInfo():array{
+        return [
+            'builtin' => [
+                'Linux' => [
+                    'core','date','filter','hash','json','lexbor','libxml','openssl','pcntl','pcre','random','reflection','session','sodium','spl','standard','uri','Zend OPcache','zlib'
+                ],
+                'Windows' => [
+                    'bcmath','calendar','core','ctype','date','dom','filter','hash','iconv','json','lexbor','libxml','mysqlnd','pcre','pdo','phar','random','readline','reflection','session','simplexml','spl','standard','tokenizer','uri','xml','xmlreader','xmlwriter','Zend OPcache','zlib'
+                ]
+            ],
+            'bundled' => [
+                'Linux' => [
+                    'calendar','ctype','exif','ffi','fileinfo','ftp','gettext','iconv','pdo','phar','posix','readline','shmop','sockets','sysvmsg','sysvsem','sysvshm','tokenizer'
+                ],
+                'Windows' => [
+                    'bz2','com_dotnet','curl','dba','enchant','exif','ffi','fileinfo','ftp','gd','gettext','gmp','intl','ldap','mbstring','mysqli','odbc','openssl','pdo_firebird','pdo_mysql','pdo_odbc','pdo_pgsql','pdo_sqlite','pgsql','shmop','snmp','soap','sockets','sodium','sqlite3','sysvshm','tidy','xsl','zip'
+                ]
+            ],
+            'installnames' => [
+                'Linux' => [
+                    'mysqli'     => 'mysql',
+                    'pdo_mysql'  => 'mysql',
+                    'pdo_odbc'   => 'odbc',
+                    'pdo_pgsql'  => 'pgsql',
+                    'pdo_sqlite' => 'sqlite3',
+                    'pdo_dblib'  => 'sybase',
+                    'dom'        => 'xml',
+                    'simplexml'  => 'xml',
+                    'xmlreader'  => 'xml',
+                    'xmlwriter'  => 'xml',
+                    'xsl'        => 'xml',
+                ],
+                'Windows' => []
+            ]
+        ];
+    }
+    /**
+     * Gets the build info for php, thread safety and vs version.
+     *
+     * @return array An array with build info, $buildInfo['ts'] will be "nts" or "ts" and $buildInfo['vs'] will be something like "vs17".
+     */
+    public static function buildInfo():array{
+        ob_start();
+        phpinfo(INFO_GENERAL);
+        $info = ob_get_clean();
+
+        // "PHP Extension Build => API20250925,NTS,VS17"
+        if(preg_match('/PHP Extension Build\s*=>\s*API\d+,(\w+),(VS\d+)/i', $info, $m)){
+            return [
+                'ts'  => strtolower($m[1]),  // "NTS" or "TS"
+                'vs'  => strtolower($m[2]),  // "VS17" -> "vs17"
+            ];
+        }
+
+        mklog(1, "Using fallback build info");
+
+        // fallback
+        return [
+            'ts' => ZEND_THREAD_SAFE ? 'ts' : 'nts',
+            'vs' => 'vs17',
+        ];
+    }
+    /**
+     * Checks weather some extensions are loaded.
+     *
+     * @param array $extensions A list of extension names.
+     * @return boolean Weather all the extensions are loaded.
+     */
+    public static function areLoaded(array $extensions):bool{
+        $areLoaded = true;
+
+        foreach($extensions as $extension){
+            if(!extension_loaded($extension)){
+                $areLoaded = false;
+                break;
+            }
+        }
+
+        return $areLoaded;
+    }
+    /**
+     * Returns the php major and minor version with a dot seperating them.
+     *
+     * @return string returns PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION.
+     */
+    public static function phpVersion():string{
+        return PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+    }
+    /**
+     * Enables or disables an extension, uses phpenmod and phpdismod on ubuntu or edits the php.ini file on windows.
+     *
+     * @param string $extension The extension name.
+     * @param boolean $enabled Weather to enable or disable the extension.
+     * @param boolean $allowDownload Weather to allow downloading if enableing and not already installed.
+     * @return boolean Weather the operation was successful.
+     */
+    public static function setEnabled(string $extension, bool $enabled=true, bool $allowDownload=true):bool{
+        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
+            mklog(2, "Invalid extension name $extension");
+            return false;
+        }
+
+        if(extension_loaded($extension) && $enabled){
+            mklog(1, "Extension $extension is already enabled");
+            return true;
+        }
+
+        if(self::installed($extension)){
+            mklog(1, "Enabling extension " . $extension . (function_exists('mklog') ? ", you will need to restart PHP-CLI for the extension to become loaded" : ""));
+            if(PHP_OS_FAMILY === 'Linux'){
+                $exit = linuxcmd::sudo(($enabled ? "phpenmod " : "phpdismod ") . $extension);
+                if($exit !== 0){
+                    mklog(3, ($enabled ? "phpenmod " : "phpdismod ") . " command reported error code " . $exit);
+                    return false;
+                }
+                return true;
+            }
+            else{
+                return inimgmt::windowsEnableExtension($extension, $enabled);
+            }
+        }
+
+        if(!$enabled){//extension that is not installed to be disabled
+            return true;
+        }
+
+        if(!$allowDownload){
+            mklog(3, "Extension $extension is not installed and allowDownload is false");
+            return false;
+        }
+
+        mklog(1, "Installing extension " . $extension);
+        if(!self::install($extension)){
+            mklog(3, "Failed to install " . $extension);
+            return false;
+        }
+
+        if(!self::setEnabled($extension, true, false)){
+            mklog(3, "Failed to enable " . $extension . " after install");
+            return false;
+        }
+
+        return true;
+    }
+    /**
+     * Installs an extension using platform specific methods.
+     *
+     * @param string $extension The name of the extension.
+     * @return boolean Weather the extension is now installed.
+     */
+    public static function install(string $extension):bool{
+        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
+            mklog(2, "Invalid extension name $extension");
+            return false;
+        }
+
+        $extensionName = $extension;
+        $nicknames = self::extensionInfo()['installnames'][PHP_OS_FAMILY];
+        if(isset($nicknames[$extension])){
+            $extensionName = $nicknames[$extension];
+        }
+
+        if(PHP_OS_FAMILY === 'Linux'){
+            if(!self::linuxEnsurePhpRepo()){
+                mklog(3, "Failed to ensure the ondrej/php apt repository was enabled");
+                return false;
+            }
+
+            $package = "php" . self::phpVersion() . "-" . $extensionName;
+            if(!linuxcmd::aptInstall($package)){
+                mklog(3, "Failed to install " . $package);
+                return false;
+            }
+        }
+        else{
+            if(!self::windowsInstallPeclExtension($extensionName)){
+                mklog(3, "Failed to download pecl extension " . $extensionName);
+                return false;
+            }
+        }
+
+        return true;
+    }
+    /**
+     * Checks weather an extension is in stalled.
+     *
+     * @param string $extension The name of the extension.
+     * @return boolean Weather it is installed.
+     */
+    public static function installed(string $extension):bool{
+        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
+            mklog(2, "Invalid extension name $extension");
+            return false;
+        }
+
+        $extensionDir = ini_get('extension_dir');
+        if(PHP_OS_FAMILY === 'Linux'){
+            $extensionFile = $extension . ".so";
+        }
+        else{
+            $extensionFile = "php_" . $extension . ".dll";
+        }
+
+        return file_exists($extensionDir . "/" . $extensionFile);
+    }
+}
+/**
  * File management.
  */
 class files{
@@ -2416,6 +1612,280 @@ class files{
     }
 }
 /**
+ * php.ini management.
+ */
+class inimgmt{
+    /**
+     * Gets a list of hard coded php.ini settings when in the cli sapi. Last updated on php 8.5.
+     *
+     * @return array
+     */
+    public static function cliHardCoded():array{
+        return [
+            'html_errors',
+            'implicit_flush',
+            'max_execution_time',
+            'memory_limit',
+            'register_argc_argv',
+            'output_buffering',
+            'max_input_time',
+        ];
+    }
+    /**
+     * Goes over a list of lines and replaces the first line that starts with a specific string.
+     *
+     * @param array $lines The list of lines.
+     * @param string $starting What the line to replace starts with.
+     * @param string $replacement What to replace the line with.
+     * @return boolean Weather a line was found and replaced.
+     */
+    public static function replaceLineBeginingWith(array &$lines, string $starting, string $replacement):bool{
+        $count = strlen($starting);
+        $somethingHappened = false;
+        foreach($lines as $index => $line){
+            $line = trim($line);
+            if(empty($line)){
+                continue;
+            }
+
+            if(substr($line,0,$count) === $starting){
+                $lines[$index] = $replacement . "\n";
+                $somethingHappened = true;
+                break;
+            }
+        }
+
+        return $somethingHappened;
+    }
+    /**
+     * Checks weather some php.ini settings match expected values.
+     *
+     * @param array $expected The expected values, the keys are ini_get names and the values are compared to ini_get return.
+     * @return boolean Weather all the specified settings match.
+     */
+    public static function doesSettingsMatch(array $expected):bool{
+        $allMatch = true;
+        $cliHardCoded = inimgmt::cliHardCoded();
+
+        foreach($expected as $settingName => $settingValue){
+            if(in_array($settingName, $cliHardCoded)){
+                continue;
+            }
+
+            $iniSetting = ini_get($settingName);
+
+            if($iniSetting !== $settingValue){
+                $allMatch = false;
+                break;
+            }
+        }
+
+        return $allMatch;
+    }
+    /**
+     * Gets the loaded php.ini file, and checks existance.
+     *
+     * @return string|null The path on success or null on failure.
+     */
+    public static function iniPath():?string{
+        $iniPath = php_ini_loaded_file();
+        if(!is_string($iniPath) || !file_exists($iniPath)){
+            return null;
+        }
+        return $iniPath;
+    }
+    /**
+     * Backs up the loaded php.ini.
+     *
+     * @return boolean Weather the backup was successful.
+     */
+    public static function backupIni():bool{
+        $iniPath = self::iniPath();
+        if(!$iniPath){
+            return false;
+        }
+
+        $backupPath = $iniPath . date('.Y-m-d_H-i-s') . '.bak';
+
+        return copy($iniPath, $backupPath);
+    }
+    /**
+     * Reads the current php.ini using file() and returns the lines in a list.
+     *
+     * @param boolean $checkWriteable Weather to check if the file is writable.
+     * @return array|null The lines on success or null on failure.
+     */
+    public static function loadIni(bool $checkWriteable=true):?array{
+        $path = self::iniPath();
+        if(!$path){
+            return null;
+        }
+
+        if($checkWriteable && !is_writable($path)){
+            return null;
+        }
+
+        $lines = file($path);
+        if(!is_array($lines)){
+            return null;
+        }
+
+        return $lines;
+    }
+    /**
+     * Sets php.ini settings given a list of lines.
+     *
+     * @param array $lines The list of lines that represents a php.ini.
+     * @param array $settings An array where the keys are setting names and values are setting values, the values will need to be escaped before passing here.
+     * @return boolean Weather all the settings could be set.
+     */
+    public static function setSettingsOnLines(array &$lines, array $settings):bool{
+        $success = true;
+        foreach($settings as $settingName => $settingValue){
+            $replacement = $settingName . " = " . $settingValue;
+            if(!self::replaceLineBeginingWith($lines, $settingName, $replacement)){
+                if(!self::replaceLineBeginingWith($lines, ';' . $settingName, $replacement)){
+                    $success = false;
+                }
+            }
+        }
+        return $success;
+    }
+    /**
+     * Should only be used on windows - Edits the loaded php.ini to enable or disable extensions.
+     *
+     * @param string $extension The extension name.
+     * @param boolean $enabled Weather to enable or disable the extension.
+     * @param boolean $backupIni Weather to create a backup of the php.ini before editing.
+     * @return boolean Weather the edit was successful.
+     */
+    public static function windowsEnableExtension(string $extension, bool $enabled, bool $backupIni=true):bool{
+        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
+            mklog(2, "Invalid extension name $extension");
+            return false;
+        }
+
+        if(extension_loaded($extension) && $enabled){
+            mklog(1, "Extension $extension is already enabled");
+            return true;
+        }
+
+        $lines = self::loadIni();
+        if(!$lines){
+            mklog(2,"Failed to load php.ini");
+            return false;
+        }
+
+        $extensionLine = "extension=" . $extension;
+        $extensionLineIndex = null;
+        foreach($lines as $index => $line){
+            if(str_contains(str_replace(" ", "", $line), $extensionLine)){
+                $extensionLineIndex = $index;
+                break;
+            }
+        }
+
+        if($extensionLineIndex === null){
+            $lastExtensionIndex = count($lines)-1;
+            foreach($lines as $index => $line){
+                if(str_contains($line, "extension=")){
+                    $lastExtensionIndex = $index;
+                }
+            }
+
+            array_splice($lines, $lastExtensionIndex, 0, ["\n"]);//Adds empty line for new extension line
+            $extensionLineIndex = $lastExtensionIndex +1;
+        }
+
+        $lines[$extensionLineIndex] = ($enabled ? "" : ";") . $extensionLine . "\n";
+
+        return self::saveIni($lines, $backupIni);
+    }
+    /**
+     * Set php.ini settings.
+     *
+     * @param array $settings An array of settings, the keys are setting names and the values are setting values, the values need to be escaped before passing here.
+     * @return boolean Weather the setting changes were successful.
+     */
+    public static function setIniSettings(array $settings):bool{
+        $lines = self::loadIni();
+        if(!$lines){
+            mklog(3, "Failed to load php.ini");
+            return false;
+        }
+
+        if(!self::setSettingsOnLines($lines, $settings)){
+            mklog(3, "Failed to set ini settings");
+            return false;
+        }
+
+        if(!self::saveIni($lines)){
+            mklog(3, "Failed to save php.ini");
+            return false;
+        }
+
+        return true;
+    }
+    /**
+     * Saves lines to the current php.ini.
+     *
+     * @param array $lines The lines to replace the php.ini file with.
+     * @param boolean $backup Weather to create a backup of the php.ini before editing.
+     * @return boolean Weather the operation was successful.
+     */
+    public static function saveIni(array $lines, bool $backup=true):bool{
+        if($backup){
+            if(!self::backupIni()){
+                mklog(3, "Failed to create backup of php.ini before modification");
+                return false;
+            }
+        }
+
+        $path = self::iniPath();
+        if(!$path){
+            return false;
+        }
+
+        return file_put_contents($path, $lines) !== false;
+    }
+}
+/**
+ * Finds out if PHP-CLI was started with adminstrative privileges. (Ubuntu + Windows)
+ */
+class is_admin{
+    private static ?bool $state = null;
+    
+    /**
+     * Checks weather the PHP-CLI process is running as an admin. Only checks on the first call, further calls get a cached result.
+     *
+     * @return boolean Weather the process was run as admin or not.
+     */
+    public static function check():bool{
+        if(!is_bool(self::$state)){
+            mklog(0,"Checking for Administrator privilages");
+
+            if(PHP_OS_FAMILY === 'Linux'){
+                self::$state = (posix_geteuid() === 0);
+            }
+            else{
+                exec("net session >nul 2>&1", $_, $resultCode);
+                self::$state = ($resultCode === 0);
+            }
+        }
+
+        return self::$state;
+    }
+    /**
+     * Cleares the check() cache and calls check again then returns its new value.
+     *
+     * @return boolean Weather the process was run as admin or not.
+     */
+    public static function refresh():bool{
+        self::$state = null;
+        return self::check();
+    }
+}
+/**
  * Read and write json files.
  */
 class json{
@@ -2540,6 +2010,108 @@ class json{
         self::$readCache[$path]['contents'] = $value;
 
         return true;
+    }
+}
+/**
+ * Functions specifically for Ubuntu/Linux.
+ */
+class linuxcmd{
+    /**
+     * @var integer The timestamp of the last apt update.
+     */
+    private static $lastAptUpdate = 0;
+
+    /**
+     * Runs a command under sudo if not root.
+     *
+     * @param string $command The command to be passed to sudo.
+     * @return integer The exit code of the command.
+     */
+    public static function sudo(string $command):int{
+        if(!is_admin::check()){
+            if(cmd::which('sudo') === null){
+                mklog(3, "Root access is needed but sudo is not installed");
+                return 127;
+            }
+            $command = 'sudo ' . $command;
+        }
+        $process = proc_open($command, [0 => STDIN, 1 => ['file','/dev/null','w'], 2 => ['file','/dev/null','w']], $pipes);
+        return is_resource($process) ? proc_close($process) : 1;
+    }
+    /**
+     * Checks if an apt package is installed.
+     *
+     * @param string $package The package name.
+     * @return boolean Weather the package is installed.
+     */
+    public static function isAptPackageInstalled(string $package):bool{
+        // dpkg-query -W alone succeeds for any package dpkg knows about, including removed ones (status "rc"), so check for "ii" (installed).
+        exec('dpkg-query -W -f ' . escapeshellarg('${db:Status-Abbrev}') . ' ' . escapeshellarg($package) . ' 2>/dev/null', $output, $exitCode);
+        return $exitCode === 0 && str_starts_with($output[0] ?? '', 'ii');
+    }
+    /**
+     * Makes a command callable by linking it into /usr/local/bin, which is on PATH for every user, shell and sudo.
+     *
+     * @param string $target The full path of the executable.
+     * @param string $name The command name to link it as.
+     * @return boolean Whether the link exists now.
+     */
+    public static function linkToPath(string $target, string $name):bool{
+        if(!preg_match('/^[\w.+-]+$/', $name)){
+            mklog(3, "Invalid command name $name");
+            return false;
+        }
+
+        $link = '/usr/local/bin/' . $name;
+        if(is_link($link) && readlink($link) === $target){
+            return true;
+        }
+        if(file_exists($link) || is_link($link)){
+            mklog(3, "Cannot link $name: $link already exists");
+            return false;
+        }
+
+        if(self::sudo('ln -s ' . escapeshellarg($target) . ' ' . escapeshellarg($link)) !== 0){
+            mklog(3, "Failed to create $link");
+            return false;
+        }
+        return true;
+    }
+    /**
+     * Attempt to install an apt package.
+     * @param string $package The name of the package.
+     * @return bool Weather the install was a success.
+     */
+    public static function aptInstall(string $package):bool{
+        if(cmd::which('apt-get') === null){
+            mklog(3, "apt is not available, please install $package with your package manager");
+            return false;
+        }
+        $command = 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ' . escapeshellarg($package);
+        if(self::sudo($command) === 0){
+            return true;
+        }
+        // Package lists can be stale or missing (fresh installs, containers), refresh and retry once.
+        return self::updateApt(true) && self::sudo($command) === 0;
+    }
+    /**
+     * Runs apt update under sudo, has a 1 hour timeout.
+     *
+     * @param boolean $ignoreTimeout Weather to ignore the timeout.
+     * @return boolean Weather the update was a success or an update was done in the last hour and ignoretimeout is false.
+     */
+    public static function updateApt(bool $ignoreTimeout=false):bool{
+        if(!$ignoreTimeout && (time() - self::$lastAptUpdate) < 3600){
+            return true;
+        }
+
+        mklog(1, "Running apt update");
+
+        if(self::sudo("apt-get update -qq") === 0){
+            self::$lastAptUpdate = time();
+            return true;
+        }
+        return false;
     }
 }
 /**
@@ -2756,22 +2328,552 @@ class settings{
     }
 }
 /**
- * @deprecated
+ * System and environment information.
  */
-class time{
+class sysenv{
     /**
-     * Use time() instead.
-     * @deprecated
+     * Returns the full detected environment info.
+     * Cached per-request (static var) since none of this changes mid-script.
      */
-    public static function stamp(){
-        return time();
+    public static function info():array{
+        static $cache = null;
+        if(is_array($cache)){
+            return $cache;
+        }
+
+        $family = self::detectFamily();
+
+        $data = [
+            'family'      => $family,        // windows | linux | darwin | bsd | unknown
+            'distro'      => null,           // ubuntu, debian, linuxmint, kali, ... (linux only)
+            'distro_like' => [],             // e.g. ['debian'] for mint/kali - fallback matching
+            'version'     => null,           // full version: 22.04, 12, 11, 10, 23.1 ...
+            'major'       => null,           // major version only: 22, 12, 11, 10, 23 ...
+            'build'       => null,           // windows build number, if applicable
+            'arch'        => self::detectArch(),
+            'id'          => null,           // combined normalized id, e.g. "ubuntu-22"
+        ];
+
+        switch ($family) {
+            case 'windows':
+                $win = self::detectWindows();
+                $data['version'] = $win['version'];
+                $data['major']   = $win['version']; // already just "10" / "11"
+                $data['build']   = $win['build'];
+                $data['id']      = 'windows-' . $win['version'];
+                break;
+
+            case 'linux':
+                $lin = self::detectLinuxDistro();
+                $data['distro']      = $lin['id'];
+                $data['distro_like'] = $lin['id_like'];
+                $data['version']     = $lin['version'];
+                $data['major']       = $lin['major'];
+                $data['id']          = $lin['id'] . ($lin['major'] ? '-' . $lin['major'] : '');
+                break;
+
+            case 'darwin':
+                $ver = trim((string) shell_exec('sw_vers -productVersion 2>/dev/null'));
+                $ver = $ver !== '' ? $ver : php_uname('r');
+                $data['version'] = $ver;
+                $data['major']   = self::majorVersion($ver);
+                $data['id']      = 'darwin-' . $data['major'];
+                break;
+
+            default:
+                $data['id'] = 'unknown';
+        }
+
+        return $cache = $data;
     }
     /**
-     * Use microtime(true) instead.
-     * @deprecated
+     * Gets info on the terminal session php-cli is running in.
+     * Platform info (windows/linux/etc.) lives in sysenv::info().
+     * Cached per-request (static var) since none of this changes mid-script.
+     *
+     * @return array An array of booleans with string keys; desktop, headless, remote_desktop, ssh,
+     *               modern_terminal, compat_layer, wsl, tty, interactive, daemon_or_cron.
      */
-    public static function millistamp(){
-        return floor(microtime(true)*1000);
+    public static function terminalInfo():array{
+        static $cache = null;
+        if(is_array($cache)){
+            return $cache;
+        }
+
+        $family = self::info()['family'];
+
+        // Unified environment accessor
+        $env = static fn(string $key): string|false => getenv($key);
+
+        // --- Detect TTY / interactive console ---
+        // STDIN/STDOUT are only defined under the CLI SAPI
+        $hasTty = false;
+        if(defined('STDIN') && defined('STDOUT')){
+            if(function_exists('stream_isatty')){
+                $hasTty = @stream_isatty(STDIN) || @stream_isatty(STDOUT);
+            }
+            elseif(function_exists('posix_isatty')){
+                $hasTty = @posix_isatty(STDIN) || @posix_isatty(STDOUT);
+            }
+        }
+
+        // --- Shared checks ---
+        $isSSH = !empty($env('SSH_CLIENT')) || !empty($env('SSH_TTY'));
+
+        // --- Defaults ---
+        $isDesktop        = false;
+        $isRemoteDesktop  = false;
+        $isModernTerminal = false;
+        $isCompatLayer    = false;
+        $isWSL            = false;
+
+        switch ($family) {
+            case 'windows':
+                // CLIENTNAME is far more reliable than SESSIONNAME
+                // Local sessions normally report "Console"
+                // RDP sessions report remote client hostname
+                $clientName = $env('CLIENTNAME');
+                $isRemoteDesktop = !empty($clientName) && strtoupper($clientName) !== 'CONSOLE';
+
+                // If we have a TTY and are not running through SSH,
+                // assume an interactive desktop session
+                $isDesktop = $hasTty && !$isSSH;
+
+                // Modern terminal detection
+                $isModernTerminal =
+                    !empty($env('WT_SESSION')) ||      // Windows Terminal
+                    !empty($env('WT_PROFILE_ID')) ||
+                    !empty($env('ConEmuPID')) ||       // ConEmu
+                    !empty($env('TERM_PROGRAM')) ||    // VSCode/etc
+                    !empty($env('ANSICON'));
+
+                // Compatibility / subsystem layers
+                $isCompatLayer =
+                    !empty($env('MSYSTEM')) ||         // MSYS2 / Git Bash
+                    !empty($env('CYGWIN'));
+                break;
+
+            case 'linux':
+                // WSL: WSL_DISTRO_NAME / WSL_INTEROP are set for processes launched through wsl.exe.
+                // The interop file can be "WSLInterop" or "WSLInterop-late" depending on WSL version.
+                // Under WSL there is no Linux desktop - Windows owns it - so 'desktop' stays false
+                // and callers should check 'wsl' to open windows via Windows interop instead.
+                $isWSL =
+                    !empty($env('WSL_DISTRO_NAME')) ||
+                    !empty($env('WSL_INTEROP')) ||
+                    file_exists('/proc/sys/fs/binfmt_misc/WSLInterop') ||
+                    file_exists('/proc/sys/fs/binfmt_misc/WSLInterop-late');
+
+                $hasDisplay = !empty($env('DISPLAY')) || !empty($env('WAYLAND_DISPLAY'));
+
+                $hasDesktopSession =
+                    !empty($env('DESKTOP_SESSION')) ||
+                    !empty($env('XDG_CURRENT_DESKTOP')) ||
+                    !empty($env('GNOME_DESKTOP_SESSION_ID')) ||
+                    !empty($env('KDE_FULL_SESSION'));
+
+                $isDesktop = $hasDisplay && $hasDesktopSession && !$isSSH;
+
+                // Remote desktop detection
+                $isRemoteDesktop = !empty($env('XRDP_SESSION')) || !empty($env('X2GO_SESSION'));
+
+                // Modern terminal detection
+                $term        = $env('TERM');
+                $termProgram = $env('TERM_PROGRAM');
+
+                $isModernTerminal = !empty($env('VTE_VERSION')) || !empty($termProgram) ||
+                    in_array(
+                        $term,
+                        [
+                            'xterm-256color',
+                            'screen-256color',
+                            'tmux-256color',
+                            'alacritty',
+                            'wezterm',
+                        ],
+                        true
+                    );
+
+                // Wine / WSL / compatibility layers
+                $isCompatLayer = $isWSL || !empty($env('WINEPREFIX'));
+                break;
+
+            default:
+                $isDesktop = $hasTty && !$isSSH;
+        }
+
+        return $cache = [
+            // Environment type
+            'desktop'         => $isDesktop,
+            'headless'        => !$isDesktop,
+            'remote_desktop'  => $isRemoteDesktop,
+            'ssh'             => $isSSH,
+            'modern_terminal' => $isModernTerminal,
+            'compat_layer'    => $isCompatLayer,
+            'wsl'             => $isWSL,
+
+            // TTY / interactivity
+            'tty'             => $hasTty,
+            'interactive'     => $hasTty && !$isSSH,
+            'daemon_or_cron'  => !$hasTty && !$isSSH,
+        ];
+    }
+    /**
+     * Check compatibility against a list of allowed patterns.
+     * Supports exact ids, distro-only (no version = any version),
+     * and "*-like" family fallbacks via distro_like.
+     *
+     * Examples:
+     *   sysenv_matches(['ubuntu-22', 'ubuntu-24'])
+     *   sysenv_matches(['ubuntu'])              // any ubuntu version
+     *   sysenv_matches(['debian'])              // matches debian AND mint/kali (via id_like)
+     *   sysenv_matches(['windows-10', 'windows-11'])
+     */
+    public static function matches(array $allowed):bool{
+        $info = self::info();
+
+        foreach ($allowed as $pattern) {
+            // Exact full id match
+            if ($pattern === $info['id']) {
+                return true;
+            }
+            // Distro/family-only match (no version specified)
+            if ($info['distro'] !== null && $pattern === $info['distro']) {
+                return true;
+            }
+            if ($info['family'] !== null && $pattern === $info['family']) {
+                return true;
+            }
+            // "id_like" fallback, e.g. pattern "debian" matches Mint/Kali
+            if (in_array($pattern, $info['distro_like'], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+    public static function architecture():string{
+        return self::info()['arch'];
+    }
+    /** Is this a 64-bit architecture? */
+    public static function is64bit():bool{
+        return in_array(self::info()['arch'], ['x86_64', 'amd64', 'arm64', 'aarch64'], true);
+    }
+    private static function detectFamily():string{
+        return match (PHP_OS_FAMILY){
+            'Windows' => 'windows',
+            'Linux'   => 'linux',
+            'Darwin'  => 'darwin',
+            'BSD'     => 'bsd',
+            default   => 'unknown',
+        };
+    }
+    private static function detectArch():string{
+        $m = strtolower(php_uname('m'));
+        return match($m){
+            'x86_64', 'amd64', 'x64'              => 'amd64',
+            'aarch64', 'arm64'                    => 'arm64',
+            'i386', 'i486', 'i586', 'i686', 'x86' => 'x86',
+            ''                                    => 'unknown',
+            default                               => $m,
+        };
+    }
+    /** Extracts the major (leading numeric) component from a version string. */
+    private static function majorVersion(?string $version):?string{
+        if($version === null || $version === ''){
+            return null;
+        }
+        if(preg_match('/^(\d+)/', $version, $m)){
+            return $m[1];
+        }
+        return $version;
+    }
+    /**
+     * Reads /etc/os-release for machine-readable distro identity.
+     * ID = e.g. ubuntu, debian, linuxmint, kali, fedora, arch
+     * ID_LIKE = space separated fallback family, e.g. "debian" for mint/kali
+     */
+    private static function detectLinuxDistro():array{
+        $result = ['id' => 'linux', 'id_like' => [], 'version' => null, 'major' => null];
+
+        if (is_readable('/etc/os-release')) {
+            $data = parse_ini_file('/etc/os-release') ?: [];
+
+            if (!empty($data['ID'])) {
+                $result['id'] = strtolower($data['ID']);
+            }
+            if (!empty($data['ID_LIKE'])) {
+                $result['id_like'] = array_map('strtolower', explode(' ', $data['ID_LIKE']));
+            }
+            if (!empty($data['VERSION_ID'])) {
+                $result['version'] = $data['VERSION_ID'];
+                $result['major']   = self::majorVersion($data['VERSION_ID']);
+            }
+        }
+
+        return $result;
+    }
+    /**
+     * Windows 10 vs 11 both report kernel "10.0.x" - the only reliable
+     * signal is the build number. 22000+ = Windows 11.
+     */
+    private static function detectWindows():array{
+        $build = null;
+
+        $out = shell_exec('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentBuildNumber 2>NUL');
+        if ($out && preg_match('/CurrentBuildNumber\s+REG_SZ\s+(\d+)/i', $out, $m)) {
+            $build = (int) $m[1];
+        }
+
+        // Fallback if registry query fails for some reason
+        if ($build === null) {
+            $release = php_uname('r'); // e.g. "10.0.22631"
+            if (preg_match('/(\d+)$/', $release, $m)) {
+                $build = (int) $m[1];
+            }
+        }
+
+        $version = ($build !== null && $build >= 22000) ? '11' : '10';
+
+        return ['version' => $version, 'build' => $build];
+    }
+
+    // Processes
+    private static $cpuSamples = [];
+    private static $cpuCount = null;
+    private static $clockTicks = null;
+
+    /**
+     * Gets the name of a running process.
+     *
+     * @param integer $pid The process id.
+     * @return string|null The name, e.g. "java.exe" on Windows or "java" on Linux, or null if there is no such process.
+     */
+    public static function processName(int $pid):?string{
+        if($pid < 1){
+            return null;
+        }
+
+        if(PHP_OS_FAMILY === 'Windows'){
+            return self::tasklistRow($pid)[0] ?? null;
+        }
+
+        $name = @file_get_contents("/proc/$pid/comm");
+        return is_string($name) ? trim($name) : null;
+    }
+    /**
+     * Gets the memory a process is using (its working set on Windows, resident memory on Linux).
+     *
+     * @param integer $pid The process id.
+     * @return integer|null The memory in megabytes, or null if there is no such process.
+     */
+    public static function processMemory(int $pid):?int{
+        if($pid < 1){
+            return null;
+        }
+
+        if(PHP_OS_FAMILY === 'Windows'){
+            $row = self::tasklistRow($pid);
+            if(!isset($row[4])){
+                return null;
+            }
+            // e.g. "1,234,567 K", the thousands separator depends on the language Windows is set to.
+            $kb = preg_replace('/\D/', '', $row[4]);
+            return $kb === '' ? null : intdiv((int) $kb, 1024);
+        }
+
+        $status = @file_get_contents("/proc/$pid/status");
+        if(!is_string($status) || !preg_match('/^VmRSS:\s+(\d+)\s+kB/m', $status, $m)){
+            return null;
+        }
+        return intdiv((int) $m[1], 1024);
+    }
+    /**
+     * Gets how much of the whole computer's CPU a process is using, like Task Manager.
+     * It is measured between calls for the same process, the first call measures over a short moment.
+     * On Windows it is measured at most every 3 seconds, calls in between return the last value, as measuring there takes a moment.
+     *
+     * @param integer $pid The process id.
+     * @return float|null The percentage from 0 to 100, or null if there is no such process.
+     */
+    public static function processCpuUsage(int $pid):?float{
+        if($pid < 1){
+            return null;
+        }
+
+        $minInterval = PHP_OS_FAMILY === 'Windows' ? 3.0 : 0.5;
+        $previous = self::$cpuSamples[$pid] ?? null;
+        if($previous !== null && microtime(true) - $previous['time'] < $minInterval){
+            return $previous['usage'];
+        }
+
+        if($previous === null){
+            $seconds = self::processCpuSeconds($pid);
+            if($seconds === null){
+                return null;
+            }
+            $previous = ['time' => microtime(true), 'cpu' => $seconds, 'usage' => 0.0];
+            usleep(250000);
+        }
+
+        $seconds = self::processCpuSeconds($pid);
+        $now = microtime(true);
+        if($seconds === null){
+            unset(self::$cpuSamples[$pid]);
+            return null;
+        }
+
+        $elapsed = ($now - $previous['time']) * self::cpuCount();
+        $usage = $elapsed > 0 ? ($seconds - $previous['cpu']) / $elapsed * 100 : 0.0;
+        $usage = round(min(max($usage, 0.0), 100.0), 1);
+
+        self::$cpuSamples[$pid] = ['time' => $now, 'cpu' => $seconds, 'usage' => $usage];
+        return $usage;
+    }
+    /**
+     * Lists the processes a process started.
+     *
+     * @param integer $pid The parent process id.
+     * @return array Process id => name, e.g. [1234 => "java.exe"], empty if there are none.
+     */
+    public static function childProcesses(int $pid):array{
+        if($pid < 1){
+            return [];
+        }
+
+        $children = [];
+
+        if(PHP_OS_FAMILY === 'Windows'){
+            $lines = self::powershell('Get-CimInstance Win32_Process -Filter "ParentProcessId=' . $pid . '" | ForEach-Object { "$($_.ProcessId)|$($_.Name)" }');
+            foreach($lines ?? [] as $line){
+                $parts = explode('|', trim($line), 2);
+                if(count($parts) === 2 && ctype_digit($parts[0])){
+                    $children[(int) $parts[0]] = $parts[1];
+                }
+            }
+            return $children;
+        }
+
+        foreach(glob('/proc/[0-9]*/stat') ?: [] as $statFile){
+            $stat = @file_get_contents($statFile);
+            if(!is_string($stat)){
+                continue; // it exited while looking
+            }
+            // "1234 (name) S 1000 ...", the name can contain spaces and brackets so split at the last ")".
+            $open = strpos($stat, '(');
+            $close = strrpos($stat, ')');
+            if($open === false || $close === false){
+                continue;
+            }
+            $fields = explode(' ', substr($stat, $close + 2));
+            if((int) ($fields[1] ?? 0) === $pid){
+                $children[(int) substr($stat, 0, $open - 1)] = substr($stat, $open + 1, $close - $open - 1);
+            }
+        }
+        ksort($children);
+        return $children;
+    }
+    /**
+     * Stops a process straight away, without letting it save anything.
+     *
+     * @param integer $pid The process id.
+     * @param boolean $tree Also stop the processes it started, and theirs.
+     * @return boolean Whether the process was stopped.
+     */
+    public static function killProcess(int $pid, bool $tree=false):bool{
+        if($pid < 1 || $pid === getmypid()){
+            return false;
+        }
+
+        if(PHP_OS_FAMILY === 'Windows'){
+            exec('taskkill /F ' . ($tree ? '/T ' : '') . '/PID ' . $pid . ' 2>NUL', $out, $code);
+            return $code === 0;
+        }
+
+        if($tree){
+            foreach(self::childProcesses($pid) as $childPid => $name){
+                self::killProcess($childPid, true);
+            }
+        }
+
+        if(function_exists('posix_kill')){
+            return posix_kill($pid, 9);
+        }
+        exec('kill -9 ' . $pid . ' 2>/dev/null', $out, $code);
+        return $code === 0;
+    }
+    /**
+     * Gets the number of logical processors.
+     *
+     * @return integer The number of logical processors, at least 1.
+     */
+    public static function cpuCount():int{
+        if(self::$cpuCount !== null){
+            return self::$cpuCount;
+        }
+
+        $count = 0;
+        if(PHP_OS_FAMILY === 'Windows'){
+            $count = (int) getenv('NUMBER_OF_PROCESSORS');
+        }
+        else{
+            $cpuinfo = @file_get_contents('/proc/cpuinfo');
+            if(is_string($cpuinfo)){
+                $count = preg_match_all('/^processor\s*:/m', $cpuinfo);
+            }
+        }
+
+        return self::$cpuCount = max(1, $count);
+    }
+    /**
+     * Total CPU time a process has used, in seconds.
+     */
+    private static function processCpuSeconds(int $pid):?float{
+        if(PHP_OS_FAMILY === 'Windows'){
+            $lines = self::powershell('(Get-Process -Id ' . $pid . ' -ErrorAction Stop).TotalProcessorTime.TotalSeconds.ToString([cultureinfo]::InvariantCulture)');
+            $value = trim($lines[0] ?? '');
+            return is_numeric($value) ? (float) $value : null;
+        }
+
+        $stat = @file_get_contents("/proc/$pid/stat");
+        $close = is_string($stat) ? strrpos($stat, ')') : false;
+        if($close === false){
+            return null;
+        }
+        // Fields after the name start at field 3 (state), utime and stime are fields 14 and 15, in clock ticks.
+        $fields = explode(' ', substr($stat, $close + 2));
+        if(!isset($fields[12])){
+            return null;
+        }
+
+        if(self::$clockTicks === null){
+            $ticks = (int) trim((string) @shell_exec('getconf CLK_TCK 2>/dev/null'));
+            self::$clockTicks = $ticks > 0 ? $ticks : 100;
+        }
+
+        return ((int) $fields[11] + (int) $fields[12]) / self::$clockTicks;
+    }
+    /**
+     * A process's row from tasklist: name, pid, session name, session number, memory.
+     */
+    private static function tasklistRow(int $pid):?array{
+        exec('tasklist /FI "PID eq ' . $pid . '" /FO CSV /NH 2>NUL', $out, $code);
+        foreach($out as $line){
+            $row = str_getcsv($line, ',', '"', '');
+            if(count($row) >= 5 && (int) $row[1] === $pid){
+                return $row;
+            }
+        }
+        return null;
+    }
+    /**
+     * Runs a PowerShell script, passed encoded so nothing in it needs quoting.
+     *
+     * @return array|null The lines it printed, or null if it failed.
+     */
+    private static function powershell(string $script):?array{
+        [$code, $output] = windowscmd::powershell($script);
+        return $code === 0 ? $output : null;
     }
 }
 /**
@@ -2975,6 +3077,217 @@ class user_input{
         }
     }
 }
+/**
+ * Functions for windows specific things.
+ */
+class windowscmd{
+    /**
+     * Quote one argument using Windows command-line rules, escape quotes and slashes.
+     * @param string $a The argument that will be quoted.
+     * @return string The quoted argument.
+     */
+    public static function processArg(string $a): string {
+        if($a !== '' && !preg_match('/[\s"]/', $a)){
+            return $a;
+        }
+        $a = preg_replace('/(\\\\*)"/', '$1$1\\"', $a); // escape quotes (and backslashes before them)
+        $a = preg_replace('/(\\\\+)$/', '$1$1', $a);    // double trailing backslashes
+        return '"' . $a . '"';
+    }
+    /**
+     * Start $exe elevated (triggers UAC) and waits for the exe to exit.
+     * @param string $exe 
+     * @param array $args 
+     * @return int The exit code of the process or 1223 (ERROR_CANCELLED) if the user clicks "No" on the UAC prompt.
+     */
+    public static function runElevated(string $exe, array $args = []): int {
+        $argStr  = implode(' ', array_map('windowscmd::processArg', $args));
+
+        $script = 'try { $p = Start-Process -FilePath ' . self::psQuote($exe)
+            . ($argStr !== '' ? ' -ArgumentList ' . self::psQuote($argStr) : '')
+            . ' -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { exit 1223 }';
+
+        // -EncodedCommand (UTF-16LE base64) avoids cmd.exe/PowerShell quoting problems entirely
+        $encoded = base64_encode(iconv('UTF-8', 'UTF-16LE', $script));
+        passthru("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded", $code);
+        return $code;
+    }
+    /**
+     * Quotes a string.
+     * @param string $s The string to be quoted.
+     * @return string The quoted string.
+     */
+    public static function psQuote(string $s):string{
+        return "'" . str_replace("'", "''", $s) . "'";
+    }
+    /**
+     * Adds a folder to the current user's PATH (HKCU\Environment\Path) and to this process's PATH.
+     * Keeps the registry value as REG_EXPAND_SZ so entries like %USERPROFILE%\... keep working, skips folders already in it
+     * (compared after expanding variables, ignoring case and trailing slashes), and tells Windows so newly started programs see it.
+     * Terminals that are already open need restarting.
+     *
+     * @param string $dir The folder to add.
+     * @param bool $prepend Put it at the front of PATH instead of the end.
+     * @return bool Whether the folder is in the user PATH now (added or already there).
+     */
+    public static function addToUserPath(string $dir, bool $prepend=false):bool{
+        $dir = rtrim(trim($dir), '\\/');
+        // A ; would split it into two PATH entries, and " can't appear in a Windows path.
+        if($dir === '' || strpbrk($dir, ';"') !== false){
+            mklog(2, "Not adding '$dir' to user PATH: it is empty or contains ; or \"");
+            return false;
+        }
+
+        // Sent as -EncodedCommand so quotes in the path (e.g. a username with an apostrophe) can't break it.
+        $ps = '$dir = ' . self::psQuote($dir) . "\n" . '$prepend = ' . ($prepend ? '$true' : '$false') . "\n" . <<<'PS'
+$ErrorActionPreference = 'Stop'
+$norm = { param($p) [Environment]::ExpandEnvironmentVariables($p).Trim().TrimEnd('\', '/').ToLowerInvariant() }
+# The registry is read and written directly: [Environment]::SetEnvironmentVariable would expand %VARIABLES% and save PATH as REG_SZ.
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$exists = $false
+try {
+    $current = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $parts = @($current -split ';' | Where-Object { $_.Trim() -ne '' })
+    $target = & $norm $dir
+    foreach ($p in $parts) { if ((& $norm $p) -eq $target) { $exists = $true; break } }
+    if (-not $exists) {
+        if ($prepend) { $parts = @($dir) + $parts } else { $parts = $parts + @($dir) }
+        $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    }
+} finally { $key.Close() }
+if ($exists) { 'EXISTS' } else {
+    # Writing the registry directly doesn't tell Windows. Setting and removing a throwaway variable this way does,
+    # so programs started afterwards (e.g. from Explorer) get the new PATH.
+    $tmp = 'PHP_CLI_PATH_REFRESH_' + [guid]::NewGuid().ToString('N')
+    [Environment]::SetEnvironmentVariable($tmp, '1', 'User')
+    [Environment]::SetEnvironmentVariable($tmp, $null, 'User')
+    'ADDED'
+}
+PS;
+        exec('powershell -NoProfile -NonInteractive -EncodedCommand ' . base64_encode(iconv('UTF-8', 'UTF-16LE', $ps)), $out, $code);
+        $out = array_map('trim', $out);
+        if($code !== 0 || (!in_array('EXISTS', $out, true) && !in_array('ADDED', $out, true))){
+            mklog(3, "Failed to add $dir to user PATH (powershell exit $code)");
+            return false;
+        }
+
+        // This process too, so anything PHP-CLI starts from now on sees it.
+        $current = rtrim((string) getenv('PATH'), ';');
+        $entries = array_map(fn($p) => strtolower(rtrim(trim($p), '\\/')), explode(';', $current));
+        if(!in_array(strtolower($dir), $entries, true)){
+            if(!putenv('PATH=' . ($prepend ? $dir . ';' . $current : $current . ';' . $dir))){
+                mklog(2, "Added $dir to user PATH but could not update this process, please restart PHP-CLI to see changes");
+            }
+        }
+
+        mklog(in_array('EXISTS', $out, true) ? 0 : 1, (in_array('EXISTS', $out, true) ? "$dir is already in" : "Added $dir to") . " user PATH");
+        return true;
+    }
+
+    /**
+     * Runs a PowerShell script and waits for it to finish.
+     * The script is passed encoded, so nothing in it needs quoting or escaping, and output comes back as UTF-8.
+     * A long script is run from a temporary file instead, as cmd.exe limits a command line to 8191 characters.
+     *
+     * @param string $script The PowerShell script, can be several lines.
+     * @param boolean $includeErrors Put error messages in the output too, by default they are thrown away.
+     * @return array [exit code, lines of output]. The exit code is 0 unless the script fails with an uncaught
+     *               terminating error (e.g. -ErrorAction Stop) or calls exit with a code. On anything but Windows it is [-1, []].
+     */
+    public static function powershell(string $script, bool $includeErrors=false):array{
+        if(PHP_OS_FAMILY !== 'Windows'){
+            mklog(2, "PowerShell can only be run on Windows");
+            return [-1, []];
+        }
+
+        // Windows PowerShell otherwise writes output in the console's old code page, mangling anything that isn't ASCII.
+        $script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8' . "\r\n" . $script;
+
+        $base = 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass ';
+        $redirect = $includeErrors ? ' 2>&1' : ' 2>NUL';
+
+        $utf16 = @iconv('UTF-8', 'UTF-16LE', $script);
+        if($utf16 === false){
+            mklog(2, "The PowerShell script is not valid UTF-8");
+            return [-1, []];
+        }
+        $encoded = base64_encode($utf16);
+
+        $tempFile = null;
+        if(strlen($encoded) < 7500){
+            $command = $base . '-EncodedCommand ' . $encoded;
+        }
+        else{
+            $tempFile = tempnam(sys_get_temp_dir(), 'phpcli');
+            if($tempFile === false){
+                mklog(2, "Failed to create a temporary file for a long PowerShell script");
+                return [-1, []];
+            }
+            // tempnam makes the file, PowerShell only runs files ending in .ps1.
+            @unlink($tempFile);
+            $tempFile .= '.ps1';
+            // With a byte order mark, as Windows PowerShell reads a file without one in the old code page.
+            if(file_put_contents($tempFile, "\xEF\xBB\xBF" . $script) === false){
+                mklog(2, "Failed to write a temporary file for a long PowerShell script");
+                return [-1, []];
+            }
+            $command = $base . '-File ' . cmd::arg($tempFile);
+        }
+
+        exec($command . $redirect, $output, $code);
+
+        if($tempFile !== null){
+            @unlink($tempFile);
+        }
+
+        return [$code, $output];
+    }
+    /**
+     * Gets the version of the Microsoft Visual C++ Redistributable that is installed, which PHP and many programs need on Windows.
+     * Every Visual C++ from 2015 onwards is version 14 and installs as "14.0", a newer one replacing an older one.
+     *
+     * @param string $major The registry version, "14.0" for Visual C++ 2015 and newer.
+     * @param string|null $arch The architecture: "amd64" (also "x64"), "arm64" or "x86", null for this computer's architecture.
+     * @return string|null The version, e.g. "14.44.35211.00", or null if it is not installed or this is not Windows.
+     */
+    public static function vcRuntimeVersion(string $major="14.0", ?string $arch=null):?string{
+        if(PHP_OS_FAMILY !== 'Windows' || preg_match('/^\d+\.\d+$/', $major) !== 1){
+            return null;
+        }
+
+        $arch = strtolower($arch ?? sysenv::architecture());
+        $registryArch = match($arch){
+            'amd64', 'x64' => 'x64',
+            'arm64' => 'arm64',
+            'x86' => 'x86',
+            default => null
+        };
+        if($registryArch === null){
+            return null;
+        }
+
+        // The installer is 32-bit, so its keys are in the 32-bit view of the registry whatever architecture it installs.
+        $key = 'HKLM\\SOFTWARE\\Microsoft\\VisualStudio\\' . $major . '\\VC\\Runtimes\\' . $registryArch;
+        exec('reg query "' . $key . '" /reg:32 2>NUL', $output, $code);
+        if($code !== 0){
+            return null;
+        }
+
+        $installed = false;
+        $version = null;
+        foreach($output as $line){
+            if(preg_match('/^\s*Installed\s+REG_DWORD\s+0x0*1\s*$/i', $line)){
+                $installed = true;
+            }
+            elseif(preg_match('/^\s*Version\s+REG_SZ\s+v?([\d.]+)\s*$/i', $line, $m)){
+                $version = $m[1];
+            }
+        }
+
+        // An uninstall can leave the key behind with Installed set to 0.
+        return $installed ? $version : null;
+    }
+}
 
 /**
  * Makes a log entry and displays it to the user.
@@ -3122,15 +3435,6 @@ function downloadCaBundle(string $destPath):bool{
     }
 
     return (bool) @file_put_contents($destPath, $data);
-}
-/**
- * Enables an extension in php.ini config file. A restart of PHP-CLI is required to actually enable the extension after this is called.
- *
- * @param string $extension The extension to enable.
- * @return boolean True if the config file was edited, false otherwise.
- */
-function extension_enable(string $extension):bool{
-    return extensions::setEnabled($extension, true);
 }
 /**
  * Checks weather an extension is loaded, and enables it if not allready loaded.
