@@ -41,12 +41,9 @@ class pkgmgr{
                     $rowData[] = $packageInfo['description'];
                 }
                 if(in_array("deps", $command['options'])){
-                    $dependenciesString = count($packageInfo['dependencies']) . ": ";
-                    ksort($packageInfo['dependencies']);
-                    foreach($packageInfo['dependencies'] as $dependencyId => $dependencyVersion){
-                        $dependenciesString .= $dependencyId . ", ";
-                    }
-                    $rowData[] = substr($dependenciesString,0,-2);
+                    $dependencyIds = array_column($packageInfo['dependencies'], 'id');
+                    sort($dependencyIds);
+                    $rowData[] = count($dependencyIds) . (empty($dependencyIds) ? "" : ": " . implode(", ", $dependencyIds));
                 }
 
                 $rowsData[] = $rowData;
@@ -189,6 +186,8 @@ class pkgmgr{
             }
         }
 
+        // Only the dependencies that pass these checks are loaded below, an optional one that is missing or too old is left out.
+        $dependenciesToLoad = [];
         foreach($info['dependencies'] as $dependency){
             if(in_array($dependency['id'], self::$preloadedClasses) || $dependency['id'] === "php_cli"){
                 continue;
@@ -206,14 +205,16 @@ class pkgmgr{
 
             if(version_compare($localDependencyInfo['version'], $dependency['min'], "<")){
                 if($dependency['optional'] ?? false){
-                    mklog(0, "Optional dependency " . $dependency['id'] . " for $packageId is below the minimum requested version");
+                    mklog(2, "Optional dependency " . $dependency['id'] . " for $packageId is below the minimum version " . $dependency['min'] . ", so $packageId will run without it");
                     continue;
                 }
                 mklog(3, "Failed to load package $packageId because one of its dependencies (" . $dependency['id'] . ") is installed but is below the minimum required version");
                 return false;
             }
+
+            $dependenciesToLoad[] = $dependency;
         }
-        foreach($info['dependencies'] as $dependency){
+        foreach($dependenciesToLoad as $dependency){
             if(!self::loadPackage($dependency['id'])){
                 if($dependency['optional'] ?? false){
                     mklog(0, "Optional dependency " . $dependency['id'] . " for $packageId failed to load");
@@ -291,12 +292,11 @@ class pkgmgr{
             return false;
         }
 
-        $localPackageInfo = self::localPackageInfo($packageId);
-        if(is_array($localPackageInfo)){
-            if($localPackageInfo['version'] === $version){
-                mklog(1, "The installed version of $packageId already matches");
-                return true;
-            }
+        // PHP-CLI is not in the packages folder, its version is the running one.
+        $installedVersion = ($packageId === "php_cli") ? PHP_CLI_VERSION : (self::localPackageInfo($packageId)['version'] ?? null);
+        if($installedVersion === $version){
+            mklog(1, "The installed version of $packageId already matches");
+            return true;
         }
 
         $info = self::packageVersionInfo($packageId, $version);
@@ -330,7 +330,7 @@ class pkgmgr{
         }
 
         // Only delete the running core (below) when the zip really contains a new one.
-        if($packageId === "php_cli" && ($zip->locateName('cli.php') === false || $zip->locateName('core/start.php') === false)){
+        if($packageId === "php_cli" && ($zip->locateName('cli.php') === false || ($zip->locateName('core/start.php') === false && $zip->locateName('core\\start.php') === false))){
             mklog(3, "The php_cli-$version zip does not contain PHP-CLI, not updating");
             $zip->close();
             @unlink($downloadFile);
@@ -346,6 +346,10 @@ class pkgmgr{
                     if(version_compare($localDependencyInfo['version'], $dependency['min'], ">=")){
                         continue;
                     }
+                }
+                elseif($dependency['optional'] ?? false){
+                    // Optional dependencies are only updated, not installed.
+                    continue;
                 }
 
                 if(!self::downloadPackage($dependency['id'])){
@@ -372,7 +376,7 @@ class pkgmgr{
         }
 
         mklog(0, "Unpacking zip for $packageId-$version");
-        if(!$zip->extractTo(($packageId === "php_cli" ? "." : "packages/$packageId"))){
+        if(!self::extractZip($zip, ($packageId === "php_cli" ? "." : "packages/$packageId"))){
             mklog(3, "Failed to extract contents from package $packageId-$version zip file");
             $zip->close();
             return false;
@@ -426,13 +430,22 @@ class pkgmgr{
             }
         }
 
+        // Updating PHP-CLI restarts it, so it goes last for the other packages to be updated first.
+        $updateCore = in_array("php_cli", $packages, true);
+        $packages = array_values(array_diff($packages, ["php_cli"]));
+        if($updateCore){
+            $packages[] = "php_cli";
+        }
+
         foreach($packages as $package){
-            if(!self::isPackageDownloaded($package)){
+            // PHP-CLI itself is not in the packages folder.
+            if($package !== "php_cli" && !self::isPackageDownloaded($package)){
+                mklog(2, 'Cannot update package ' . $package . ' as it is not installed');
                 return false;
             }
 
             if(!self::downloadPackage($package, null, true, false)){
-                mklog(2, 'Failed to update package ' . $package,false);
+                mklog(2, 'Failed to update package ' . $package);
                 return false;
             }
         }
@@ -599,7 +612,8 @@ class pkgmgr{
         $phpMainFile = 'packages/' . $packageId . '/main.php';
 
         if(!is_file($infoFile) || !is_file($phpMainFile)){
-            mklog(2, 'The package ' . $packageId . ' has missing files');
+            // Not installed is normal (e.g. checking an optional dependency), a package folder missing files is not.
+            mklog(is_dir('packages/' . $packageId) ? 2 : 0, 'The package ' . $packageId . ' ' . (is_dir('packages/' . $packageId) ? 'has missing files' : 'is not installed'));
             return null;
         }
 
@@ -840,6 +854,62 @@ class pkgmgr{
         }
 
         return $response;
+    }
+    /**
+     * Extracts a zip into a folder. Paths written with backslashes (Windows PowerShell's Compress-Archive makes these)
+     * become folders on every system, and paths that would end up outside the folder are refused.
+     */
+    private static function extractZip(ZipArchive $zip, string $destination):bool{
+        if(!files::ensureFolder($destination)){
+            return false;
+        }
+
+        for($i = 0; $i < $zip->numFiles; $i++){
+            $name = $zip->getNameIndex($i);
+            if(!is_string($name)){
+                return false;
+            }
+
+            $relative = str_replace('\\', '/', $name);
+            $isFolder = str_ends_with($relative, '/');
+            $relative = trim($relative, '/');
+            if($relative === ''){
+                continue;
+            }
+            if(in_array('..', explode('/', $relative), true) || preg_match('#^[A-Za-z]:#', $relative) === 1){
+                mklog(2, "Refusing to extract $name, it would be outside $destination");
+                return false;
+            }
+
+            $target = $destination . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative);
+            if($isFolder){
+                if(!files::ensureFolder($target)){
+                    return false;
+                }
+                continue;
+            }
+
+            if(!files::ensureFolder(dirname($target))){
+                return false;
+            }
+            $stream = $zip->getStream($name);
+            $out = @fopen($target, 'wb');
+            if($stream === false || $out === false){
+                if($stream !== false){
+                    fclose($stream);
+                }
+                mklog(2, "Failed to extract $name");
+                return false;
+            }
+            $copied = stream_copy_to_stream($stream, $out);
+            fclose($stream);
+            fclose($out);
+            if($copied === false){
+                mklog(2, "Failed to extract $name");
+                return false;
+            }
+        }
+        return true;
     }
     /**
      * Checks every file in a zip reads back with the size and CRC checksum the zip records for it.
