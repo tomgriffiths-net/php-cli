@@ -2642,6 +2642,7 @@ class sysenv{
     private static $cpuSamples = [];
     private static $cpuCount = null;
     private static $clockTicks = null;
+    private static $kernel32 = null;
 
     /**
      * Gets the name of a running process.
@@ -2691,7 +2692,8 @@ class sysenv{
     /**
      * Gets how much of the whole computer's CPU a process is using, like Task Manager.
      * It is measured between calls for the same process, the first call measures over a short moment.
-     * On Windows it is measured at most every 3 seconds, calls in between return the last value, as measuring there takes a moment.
+     * It is measured at most every half a second, calls in between return the last value.
+     * On Windows this needs the ffi extension to be fast, without it PowerShell is used instead, which takes a moment, so it is measured at most every 3 seconds.
      *
      * @param integer $pid The process id.
      * @return float|null The percentage from 0 to 100, or null if there is no such process.
@@ -2701,7 +2703,7 @@ class sysenv{
             return null;
         }
 
-        $minInterval = PHP_OS_FAMILY === 'Windows' ? 3.0 : 0.5;
+        $minInterval = (PHP_OS_FAMILY === 'Windows' && self::kernel32() === null) ? 3.0 : 0.5;
         $previous = self::$cpuSamples[$pid] ?? null;
         if($previous !== null && microtime(true) - $previous['time'] < $minInterval){
             return $previous['usage'];
@@ -2830,6 +2832,11 @@ class sysenv{
      */
     private static function processCpuSeconds(int $pid):?float{
         if(PHP_OS_FAMILY === 'Windows'){
+            $kernel32 = self::kernel32();
+            if($kernel32 !== null){
+                return self::windowsProcessCpuSeconds($kernel32, $pid);
+            }
+
             $lines = self::powershell('(Get-Process -Id ' . $pid . ' -ErrorAction Stop).TotalProcessorTime.TotalSeconds.ToString([cultureinfo]::InvariantCulture)');
             $value = trim($lines[0] ?? '');
             return is_numeric($value) ? (float) $value : null;
@@ -2852,6 +2859,65 @@ class sysenv{
         }
 
         return ((int) $fields[11] + (int) $fields[12]) / self::$clockTicks;
+    }
+    /**
+     * Total CPU time a process has used on Windows, asked from Windows directly, which takes microseconds rather than starting PowerShell.
+     */
+    private static function windowsProcessCpuSeconds(FFI $kernel32, int $pid):?float{
+        // PROCESS_QUERY_LIMITED_INFORMATION is enough for both calls, and is allowed for more processes than full query access.
+        $handle = $kernel32->OpenProcess(0x1000, 0, $pid);
+        if($handle === null || FFI::isNull($handle)){
+            return null;
+        }
+
+        try{
+            // A process that has ended can still be opened while something holds a handle to it, as proc_open does for processes it started.
+            $exitCode = $kernel32->new('uint32_t');
+            if(!$kernel32->GetExitCodeProcess($handle, FFI::addr($exitCode)) || $exitCode->cdata !== 259){ // 259 is STILL_ACTIVE
+                return null;
+            }
+
+            $creation = $kernel32->new('FILETIME');
+            $exit = $kernel32->new('FILETIME');
+            $kernel = $kernel32->new('FILETIME');
+            $user = $kernel32->new('FILETIME');
+            if(!$kernel32->GetProcessTimes($handle, FFI::addr($creation), FFI::addr($exit), FFI::addr($kernel), FFI::addr($user))){
+                return null;
+            }
+
+            // FILETIMEs are counts of 100 nanoseconds, split into two 32 bit halves.
+            $ticks = ($kernel->high + $user->high) * 4294967296 + $kernel->low + $user->low;
+            return $ticks / 10000000;
+        }
+        finally{
+            $kernel32->CloseHandle($handle);
+        }
+    }
+    /**
+     * The Windows functions used to measure processes, or null when they can't be used, for example on Linux or without the ffi extension.
+     */
+    private static function kernel32():?FFI{
+        if(self::$kernel32 === null){
+            self::$kernel32 = false;
+
+            // 32 bit PHP is left to PowerShell, as kernel32 uses a different calling convention there.
+            if(PHP_OS_FAMILY === 'Windows' && PHP_INT_SIZE === 8 && extension_loaded('ffi')){
+                try{
+                    self::$kernel32 = FFI::cdef('
+                        typedef struct { uint32_t low; uint32_t high; } FILETIME;
+                        void* OpenProcess(uint32_t desiredAccess, int inheritHandle, uint32_t processId);
+                        int GetExitCodeProcess(void* process, uint32_t* exitCode);
+                        int GetProcessTimes(void* process, FILETIME* creationTime, FILETIME* exitTime, FILETIME* kernelTime, FILETIME* userTime);
+                        int CloseHandle(void* handle);
+                    ', 'kernel32.dll');
+                }
+                catch(Throwable $e){
+                    mklog(2, "Could not use the ffi extension to measure processes, PowerShell will be used instead which is slower: " . $e->getMessage());
+                }
+            }
+        }
+
+        return self::$kernel32 ?: null;
     }
     /**
      * A process's row from tasklist: name, pid, session name, session number, memory.

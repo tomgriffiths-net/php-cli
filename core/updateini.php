@@ -20,6 +20,9 @@ $extensions = [
 if(PHP_OS_FAMILY === 'Linux'){
     $extensions[] = 'posix';
 }
+if(PHP_OS_FAMILY === 'Windows'){
+    $extensions[] = 'ffi';
+}
 
 /////
 
