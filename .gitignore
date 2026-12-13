@@ -4,6 +4,7 @@ conductor/**
 ffmpeg/**
 logs/**
 mcservers/**
+mcserverbackups/**
 mywebsite/**
 packages/**
 php/**
