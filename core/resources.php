@@ -1291,7 +1291,7 @@ class files{
      * @param boolean $showProgress Weather to show a progress bar, this changes the copy from copy() to many fread and fwrites.
      * @return boolean Indicates success.
      */
-    public static function copyFile(string $pathFrom, string $pathTo, bool $showProgress=true):bool{
+    public static function copyFile(string $pathFrom, string $pathTo, bool $showProgress=false):bool{
         mklog(($showProgress ? 1 : 0), 'Copying file ' . $pathFrom . ' to ' . $pathTo . ($showProgress ? " in chunks mode" : ""));
 
         if(!is_file($pathFrom)){
@@ -1363,7 +1363,10 @@ class files{
             }
 
             if($bytesCopied !== $totalBytes){
-                mklog(2, 'Failed to copy all bytes');
+                mklog(2, 'Failed to copy all bytes, ' . $bytesCopied . ' of ' . $totalBytes . ' (the file may have changed while it was copied)');
+                @fclose($in);
+                @fclose($out);
+                @unlink($pathTo);
                 return false;
             }
 
@@ -1573,13 +1576,14 @@ class files{
             return "";
         }
         
-        if(self::$progressLastTotal !== $total){
-            //Reset if total changes
+        if(self::$progressLastTotal !== $total || $current < self::$progressLastCurrent){
+            //Reset if total changes, or if it went backwards (another file of the same size)
             self::$progressStartTime = microtime(true);
             self::$progressLastTotal = $total;
             self::$progressLocalStartTime = self::$progressStartTime;
-            self::$progressLocalCurrent = $current;
-            self::$progressLastCurrent = 0;
+            //Speed is measured from now on, bytes done before this call aren't counted against this call's time
+            self::$progressLocalCurrent = 0;
+            self::$progressLastCurrent = $current;
         }
 
         $precentage = round(($current / $total) * 100);
@@ -1588,7 +1592,8 @@ class files{
             $currentDifference = $current - self::$progressLastCurrent;
             self::$progressLocalCurrent += $currentDifference;
             $timeDiff = microtime(true) - self::$progressLocalStartTime;
-            $bytesPerSecond = round(self::$progressLocalCurrent / $timeDiff);
+            //Straight after a reset no time may have passed, which was a division by zero
+            $bytesPerSecond = $timeDiff > 0 ? (int) round(self::$progressLocalCurrent / $timeDiff) : 0;
 
             if($timeDiff > 10){
                 self::$progressLocalCurrent = 0;
