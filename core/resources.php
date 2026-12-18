@@ -247,7 +247,18 @@ class cmd{
         else{
             $terminal = null;
 
-            foreach(['gnome-terminal', 'xterm', 'konsole', 'xfce4-terminal', 'lxterminal'] as $term){
+            // The desktop's own terminal first (Konsole on KDE Plasma, which can also have gnome-terminal), then any.
+            $terminals = ['gnome-terminal', 'konsole', 'xfce4-terminal', 'lxterminal', 'xterm'];
+            $desktop = strtolower((string) getenv('XDG_CURRENT_DESKTOP'));
+            $own = match(true){
+                str_contains($desktop, 'kde')  => 'konsole',
+                str_contains($desktop, 'xfce') => 'xfce4-terminal',
+                str_contains($desktop, 'lxde') => 'lxterminal',
+                default                        => 'gnome-terminal',
+            };
+            $terminals = array_values(array_unique(array_merge([$own], $terminals)));
+
+            foreach($terminals as $term){
                 if(shell_exec("which $term 2>/dev/null")){
                     $terminal = $term;
                     break;
@@ -272,7 +283,16 @@ class cmd{
                 };
 
                 if($launch){
-                    shell_exec("$launch &");
+                    // Fully detached: with nothing connected to PHP's output, shell_exec() doesn't wait for terminals that stay running
+                    // (Konsole runs its own window, gnome-terminal only asks a server to and exits), and in a session of its own,
+                    // closing this terminal doesn't close the new one.
+                    $detached = escapeshellarg($launch) . ' </dev/null >/dev/null 2>&1';
+                    if(shell_exec('command -v setsid 2>/dev/null')){
+                        shell_exec('setsid -f sh -c ' . $detached);
+                    }
+                    else{
+                        shell_exec('nohup sh -c ' . $detached . ' &');
+                    }
                     return;
                 }
             }
@@ -324,7 +344,15 @@ class cmd{
      * @return string The name of the start script.
      */
     public static function startScript():string{
-        return $_SERVER['LAUNCHER_SCRIPT'] ?? 'start.' . (PHP_OS_FAMILY === 'Linux' ? 'sh' : 'bat');
+        if(isset($_SERVER['LAUNCHER_SCRIPT'])){
+            return $_SERVER['LAUNCHER_SCRIPT'];
+        }
+        if(PHP_OS_FAMILY !== 'Linux'){
+            return 'start.bat';
+        }
+        // Started without a start script: the one for this distribution's package manager, if it is here.
+        $script = linuxcmd::packageManager() === 'dnf' ? 'start-fedora.sh' : 'start-ubuntu.sh';
+        return is_file($script) ? './' . $script : 'start.sh';
     }
     /**
      * Quotes one command line argument for the current platform, ready to put in a command string for exec() and similar.
@@ -791,11 +819,15 @@ class extensions{
     }
     //Linux
     /**
-     * UBUNTU/LINUX ONLY - Ensures the ondrej/php apt repository is enabled.
+     * LINUX ONLY - Ensures PHP's extensions can be installed: on apt distributions (Ubuntu) the ondrej/php repository is enabled,
+     * on dnf ones (Fedora) the distribution's own repositories have PHP's extensions, so there is nothing to do.
      *
      * @return boolean Weather the repository is enabled.
      */
     public static function linuxEnsurePhpRepo():bool{
+        if(linuxcmd::packageManager() === 'dnf'){
+            return true;
+        }
         // Check if the ondrej/php repo is already present
         exec("grep -rq 'ondrej/php' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null", $_, $grepExit);
         if($grepExit === 0){
@@ -850,16 +882,33 @@ class extensions{
         return false;
     }
     /**
+     * Which of extensionInfo()'s lists this PHP's are: "Windows", "Linux" (apt distributions such as Ubuntu, PHP from ondrej/php)
+     * or "Fedora" (dnf distributions, PHP from their own repositories).
+     *
+     * @return string "Windows", "Linux" or "Fedora".
+     */
+    public static function platform():string{
+        if(PHP_OS_FAMILY !== 'Linux'){
+            return 'Windows';
+        }
+        return linuxcmd::packageManager() === 'dnf' ? 'Fedora' : 'Linux';
+    }
+    /**
      * Returns extension info, contains a list of builtin extensions and bundled extensions and install names for extensions where their install name is different to the extension name reported.
-     * Access the lists like this: $extensionInfo['builtin'][PHP_OS_FAMILY] or $extensionInfo['bundled'][PHP_OS_FAMILY] or $extensionInfo['installnames'][PHP_OS_FAMILY].
+     * Access the lists like this: $extensionInfo['builtin'][extensions::platform()] or $extensionInfo['bundled'][extensions::platform()] or $extensionInfo['installnames'][extensions::platform()].
      * The installnames is not a list, it is an array where the keys are the wanted extension name and the values are the extension to install that gets the original name.
-     * Only contains info for Windows (8.5 ts zip) and Linux (Ubuntu 24.04.4 LTS on php8.5 from ondrej/php), last updated on 2026-05-27.
+     * Contains info for Windows (8.5 ts zip), Linux (Ubuntu 24.04.4 LTS on php8.5 from ondrej/php, last updated on 2026-05-27) and
+     * Fedora (Fedora 45 on php 8.5 from Fedora's repositories: builtin is compiled into php, bundled comes with php-cli in php-common, last updated on 2026-12-16).
+     * Packages don't need these to use an extension: extensions::ensure() takes the extension's own name on every platform.
      *
      * @return array The array of information about extensions.
      */
     public static function extensionInfo():array{
         return [
             'builtin' => [
+                'Fedora' => [
+                    'core','date','filter','hash','json','lexbor','libxml','openssl','pcntl','pcre','random','readline','reflection','session','sockets','spl','standard','uri','Zend OPcache','zlib'
+                ],
                 'Linux' => [
                     'core','date','filter','hash','json','lexbor','libxml','openssl','pcntl','pcre','random','reflection','session','sodium','spl','standard','uri','Zend OPcache','zlib'
                 ],
@@ -868,6 +917,9 @@ class extensions{
                 ]
             ],
             'bundled' => [
+                'Fedora' => [
+                    'bz2','calendar','ctype','curl','exif','fileinfo','ftp','gettext','iconv','phar','tokenizer'
+                ],
                 'Linux' => [
                     'calendar','ctype','exif','ffi','fileinfo','ftp','gettext','iconv','pdo','phar','posix','readline','shmop','sockets','sysvmsg','sysvsem','sysvshm','tokenizer'
                 ],
@@ -876,6 +928,9 @@ class extensions{
                 ]
             ],
             'installnames' => [
+                // dnf installs a package by anything it provides, and Fedora's PHP packages provide php-<extension> for each
+                // extension in them (php-process provides php-posix, php-xml provides php-dom), so no names are needed.
+                'Fedora' => [],
                 'Linux' => [
                     'mysqli'     => 'mysql',
                     'pdo_mysql'  => 'mysql',
@@ -946,7 +1001,7 @@ class extensions{
         return PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
     }
     /**
-     * Enables or disables an extension, uses phpenmod and phpdismod on ubuntu or edits the php.ini file on windows.
+     * Enables or disables an extension, uses phpenmod and phpdismod on ubuntu, its ini file in /etc/php.d on Fedora, or edits the php.ini file on windows.
      *
      * @param string $extension The extension name.
      * @param boolean $enabled Weather to enable or disable the extension.
@@ -966,6 +1021,9 @@ class extensions{
 
         if(self::installed($extension)){
             mklog(1, "Enabling extension " . $extension . (function_exists('mklog') ? ", you will need to restart PHP-CLI for the extension to become loaded" : ""));
+            if(PHP_OS_FAMILY === 'Linux' && linuxcmd::packageManager() === 'dnf'){
+                return self::fedoraSetEnabled($extension, $enabled);
+            }
             if(PHP_OS_FAMILY === 'Linux'){
                 $exit = linuxcmd::sudo(($enabled ? "phpenmod " : "phpdismod ") . $extension);
                 if($exit !== 0){
@@ -1014,12 +1072,19 @@ class extensions{
         }
 
         $extensionName = $extension;
-        $nicknames = self::extensionInfo()['installnames'][PHP_OS_FAMILY];
+        $nicknames = self::extensionInfo()['installnames'][self::platform()];
         if(isset($nicknames[$extension])){
             $extensionName = $nicknames[$extension];
         }
 
-        if(PHP_OS_FAMILY === 'Linux'){
+        if(PHP_OS_FAMILY === 'Linux' && linuxcmd::packageManager() === 'dnf'){
+            // php-<name> is provided by whichever package has the extension, PECL ones are php-pecl-<name>.
+            if(!linuxcmd::install("php-" . $extensionName) && !linuxcmd::install("php-pecl-" . $extensionName)){
+                mklog(3, "Failed to install php-" . $extensionName . " or php-pecl-" . $extensionName);
+                return false;
+            }
+        }
+        elseif(PHP_OS_FAMILY === 'Linux'){
             if(!self::linuxEnsurePhpRepo()){
                 mklog(3, "Failed to ensure the ondrej/php apt repository was enabled");
                 return false;
@@ -1038,6 +1103,113 @@ class extensions{
             }
         }
 
+        return true;
+    }
+    /**
+     * FEDORA (dnf distributions) - Enables or disables an installed extension. Fedora loads each extension from its own ini file in
+     * /etc/php.d (PHP's scan directory), such as 40-zip.ini, which its package puts there. Enabling uncomments its line, or writes a
+     * new 40-<name>.ini, disabling comments it out (as Fedora's own packages do), so it can be enabled again. Uses sudo if needed.
+     *
+     * @param string $extension The extension name.
+     * @param boolean $enabled Weather to enable or disable it.
+     * @param string|null $scanDir The ini folder, PHP's scan directory if null.
+     * @return boolean Weather it worked.
+     */
+    public static function fedoraSetEnabled(string $extension, bool $enabled, ?string $scanDir=null):bool{
+        if(!preg_match('/^[a-z0-9_-]{1,64}$/', $extension)){
+            mklog(2, "Invalid extension name $extension");
+            return false;
+        }
+        $scanDir = $scanDir ?? self::iniScanDir();
+        if($scanDir === null){
+            mklog(3, "PHP has no folder of ini files to enable $extension in");
+            return false;
+        }
+
+        $files = [];
+        foreach(glob(rtrim($scanDir, '/') . '/*.ini') ?: [] as $file){
+            if(preg_match('/^(?:\d+-)?' . preg_quote($extension, '/') . '\.ini$/', basename($file)) === 1){
+                $files[] = $file;
+            }
+        }
+
+        if($files === []){
+            if(!$enabled){
+                return true; // nothing loads it
+            }
+            $isZend = in_array($extension, ['opcache', 'xdebug'], true);
+            $content = "; Enable " . $extension . " extension module (added by PHP-CLI)\n" . ($isZend ? "zend_extension=" : "extension=") . $extension . "\n";
+            return self::writeSystemFile(rtrim($scanDir, '/') . '/40-' . $extension . '.ini', $content);
+        }
+
+        foreach($files as $file){
+            $content = @file_get_contents($file);
+            if($content === false){
+                mklog(3, "Failed to read $file");
+                return false;
+            }
+            $new = self::fedoraIniEdit($content, $extension, $enabled);
+            if($new === null){
+                // There is a file for it, but without a line for it, an extension loaded some other way.
+                mklog(2, "$file has no line loading $extension, leaving it as it is");
+                continue;
+            }
+            if($new !== $content && !self::writeSystemFile($file, $new)){
+                return false;
+            }
+        }
+        return true;
+    }
+    /**
+     * FEDORA - An ini file's contents with the line loading an extension uncommented ($enabled) or commented out.
+     *
+     * @return string|null The new contents (the same if there is nothing to change), or null if no line loads the extension.
+     */
+    public static function fedoraIniEdit(string $content, string $extension, bool $enabled):?string{
+        $lines = preg_split('/\r?\n/', $content);
+        $pattern = '/^(\s*)(;+\s*)?((?:zend_)?extension\s*=\s*["\']?' . preg_quote($extension, '/') . '(?:\.so)?["\']?\s*)$/';
+        $found = false;
+        foreach($lines as $i => $line){
+            if(preg_match($pattern, $line, $m) !== 1){
+                continue;
+            }
+            $found = true;
+            $lines[$i] = $m[1] . ($enabled ? "" : ";") . $m[3];
+        }
+        return $found ? implode("\n", $lines) : null;
+    }
+    /**
+     * The folder PHP reads extra ini files from (/etc/php.d on Fedora), or null if it has none.
+     */
+    public static function iniScanDir():?string{
+        $dir = PHP_CONFIG_FILE_SCAN_DIR;
+        // Several folders can be given (":"-separated), the first is PHP's own.
+        $dir = explode(PATH_SEPARATOR, (string) $dir)[0];
+        return $dir !== '' && is_dir($dir) ? $dir : null;
+    }
+    /**
+     * Writes a file that may need root, such as one in /etc: directly if it can, otherwise through sudo (a temporary file copied into place).
+     */
+    private static function writeSystemFile(string $path, string $content):bool{
+        if((is_file($path) && is_writable($path)) || (!file_exists($path) && is_writable(dirname($path)))){
+            if(file_put_contents($path, $content) === false){
+                mklog(3, "Failed to write $path");
+                return false;
+            }
+            return true;
+        }
+        $tmp = tempnam(sys_get_temp_dir(), 'phpcli_ini_');
+        if($tmp === false || file_put_contents($tmp, $content) === false){
+            mklog(3, "Failed to write a temporary file for $path");
+            return false;
+        }
+        // install makes a new file owned by root (rw-r--r--), which gets its folder's SELinux context.
+        $exit = linuxcmd::sudo('install -m 0644 ' . escapeshellarg($tmp) . ' ' . escapeshellarg($path));
+        @unlink($tmp);
+        if($exit !== 0){
+            mklog(3, "Failed to write $path as root (exit code $exit)");
+            return false;
+        }
         return true;
     }
     /**
@@ -1870,7 +2042,8 @@ class is_admin{
             mklog(0,"Checking for Administrator privilages");
 
             if(PHP_OS_FAMILY === 'Linux'){
-                self::$state = (posix_geteuid() === 0);
+                // posix isn't always there before updateini.php has installed it (Fedora has it in php-process)
+                self::$state = function_exists('posix_geteuid') ? posix_geteuid() === 0 : trim((string) shell_exec('id -u 2>/dev/null')) === '0';
             }
             else{
                 exec("net session >nul 2>&1", $_, $resultCode);
@@ -2018,13 +2191,166 @@ class json{
     }
 }
 /**
- * Functions specifically for Ubuntu/Linux.
+ * Functions specifically for Linux. Installing system packages works on apt distributions (Ubuntu, Debian, Mint...)
+ * and dnf ones (Fedora, RHEL-like) through install(), isInstalled() and updatePackageLists(), which pick the package manager.
  */
 class linuxcmd{
     /**
      * @var integer The timestamp of the last apt update.
      */
     private static $lastAptUpdate = 0;
+    /**
+     * @var integer The timestamp of the last dnf metadata refresh.
+     */
+    private static $lastDnfUpdate = 0;
+    /**
+     * @var string|false|null The package manager, see packageManager(). Null until looked for, false if there is none.
+     */
+    private static $packageManager = null;
+
+    /**
+     * The system's package manager: "apt" (Ubuntu, Debian, Mint...) or "dnf" (Fedora, RHEL-like), or null if neither is there.
+     * The distribution decides when it has both, otherwise whichever is installed.
+     *
+     * @return string|null "apt", "dnf" or null.
+     */
+    public static function packageManager():?string{
+        if(self::$packageManager === null){
+            self::$packageManager = false;
+            if(PHP_OS_FAMILY === 'Linux'){
+                $info = sysenv::info();
+                $family = array_merge([(string) $info['distro']], $info['distro_like']);
+                $hasApt = cmd::which('apt-get') !== null;
+                $hasDnf = cmd::which('dnf') !== null;
+                $dnfFirst = array_intersect($family, ['fedora', 'rhel', 'centos', 'rocky', 'almalinux', 'nobara', 'ultramarine']) !== [];
+                if($hasDnf && ($dnfFirst || !$hasApt)){
+                    self::$packageManager = 'dnf';
+                }
+                elseif($hasApt){
+                    self::$packageManager = 'apt';
+                }
+            }
+        }
+        return self::$packageManager === false ? null : self::$packageManager;
+    }
+    /**
+     * Installs system packages with the package manager (apt or dnf), as root (sudo asks for a password if it needs one).
+     * Package names often differ between distributions, so they can be given for each package manager.
+     *
+     * Examples:
+     *   linuxcmd::install('unzip')
+     *   linuxcmd::install(['curl', 'unzip'])
+     *   linuxcmd::install(['apt' => 'p7zip-full', 'dnf' => '7zip'])
+     *   linuxcmd::install(['apt' => ['openjdk-21-jre-headless'], 'dnf' => ['java-21-openjdk-headless']])
+     *
+     * On dnf a name can be anything a package provides, such as "php-posix" (which is in php-process).
+     *
+     * @param string|array $packages A package name, a list of them, or an array of them for each package manager ("apt", "dnf").
+     * @return boolean Whether they are all installed now. False if this package manager has none given, or there is no package manager.
+     */
+    public static function install(string|array $packages):bool{
+        $manager = self::packageManager();
+        if($manager === null){
+            mklog(3, "No package manager found (apt or dnf), please install " . (is_string($packages) ? $packages : json_encode($packages)) . " with your package manager");
+            return false;
+        }
+        $list = self::packagesFor($packages, $manager);
+        if($list === null){
+            mklog(3, "No package given for " . $manager);
+            return false;
+        }
+        foreach($list as $package){
+            if(!preg_match('/^[A-Za-z0-9][A-Za-z0-9._+:()-]*$/', $package)){
+                mklog(3, "Invalid package name " . $package);
+                return false;
+            }
+        }
+        $quoted = implode(' ', array_map('escapeshellarg', $list));
+
+        if($manager === 'apt'){
+            $command = 'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ' . $quoted;
+            if(self::sudo($command) === 0){
+                return true;
+            }
+            // Package lists can be stale or missing (fresh installs, containers), refresh and retry once.
+            return self::updatePackageLists(true) && self::sudo($command) === 0;
+        }
+
+        mklog(1, "Installing " . implode(', ', $list) . " with dnf");
+        if(self::sudo('dnf install -y -q ' . $quoted) === 0){
+            return true;
+        }
+        // Retry once with fresh metadata, for packages newer than the cached lists.
+        return self::sudo('dnf install -y -q --refresh ' . $quoted) === 0;
+    }
+    /**
+     * Checks if a system package is installed, with dpkg on apt systems and rpm on dnf ones.
+     * On dnf systems it is also true when an installed package provides the name (e.g. "php-posix", provided by php-process).
+     *
+     * @param string|array $package A package name, or an array of names for each package manager ("apt", "dnf"), as for install(). With a list, all of them.
+     * @return boolean Whether it is installed.
+     */
+    public static function isInstalled(string|array $package):bool{
+        $manager = self::packageManager();
+        $list = $manager === null ? null : self::packagesFor($package, $manager);
+        if($list === null || $list === []){
+            return false;
+        }
+        foreach($list as $name){
+            if($manager === 'apt'){
+                if(!self::isAptPackageInstalled($name)){
+                    return false;
+                }
+                continue;
+            }
+            exec('rpm -q --whatprovides ' . escapeshellarg($name) . ' >/dev/null 2>&1', $_, $exitCode);
+            if($exitCode !== 0){
+                return false;
+            }
+        }
+        return true;
+    }
+    /**
+     * Refreshes the package manager's package lists (apt update, or dnf makecache), at most once an hour unless told to.
+     *
+     * @param boolean $ignoreTimeout Whether to do it even if it was done in the last hour.
+     * @return boolean Whether it worked, or was done in the last hour.
+     */
+    public static function updatePackageLists(bool $ignoreTimeout=false):bool{
+        $manager = self::packageManager();
+        if($manager === 'apt'){
+            return self::updateApt($ignoreTimeout);
+        }
+        if($manager !== 'dnf'){
+            return false;
+        }
+        if(!$ignoreTimeout && (time() - self::$lastDnfUpdate) < 3600){
+            return true;
+        }
+        mklog(1, "Refreshing dnf metadata");
+        if(self::sudo('dnf makecache -q --refresh') === 0){
+            self::$lastDnfUpdate = time();
+            return true;
+        }
+        return false;
+    }
+    /**
+     * The package names for one package manager from what install() and isInstalled() are given, or null if none are given for it.
+     */
+    private static function packagesFor(string|array $packages, string $manager):?array{
+        if(is_string($packages)){
+            return [$packages];
+        }
+        if(array_key_exists('apt', $packages) || array_key_exists('dnf', $packages)){
+            $packages = $packages[$manager] ?? null;
+            if($packages === null){
+                return null;
+            }
+            $packages = is_array($packages) ? $packages : [$packages];
+        }
+        $list = array_values(array_filter(array_map('strval', $packages), fn($name) => $name !== ''));
+        return $list === [] ? null : $list;
+    }
 
     /**
      * Runs a command under sudo if not root.
@@ -2044,7 +2370,7 @@ class linuxcmd{
         return is_resource($process) ? proc_close($process) : 1;
     }
     /**
-     * Checks if an apt package is installed.
+     * Checks if an apt package is installed. For any distribution use isInstalled().
      *
      * @param string $package The package name.
      * @return boolean Weather the package is installed.
@@ -2083,7 +2409,7 @@ class linuxcmd{
         return true;
     }
     /**
-     * Attempt to install an apt package.
+     * Attempt to install an apt package. For any distribution use install(), which also takes names for each package manager.
      * @param string $package The name of the package.
      * @return bool Weather the install was a success.
      */

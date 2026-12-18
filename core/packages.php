@@ -278,7 +278,9 @@ class pkgmgr{
             return false;
         }
 
-        if(!is_string($version)){
+        // Asked for the latest version (pkgmgr update, or install without a version) rather than a particular one.
+        $latestWanted = !is_string($version);
+        if($latestWanted){
             $mainInfo = self::onlinePackageInfo($packageId);
             if(!is_array($mainInfo) || !isset($mainInfo['latestVersion']['version'])){
                 mklog(3, "Failed to get latest version info for package $packageId");
@@ -294,8 +296,18 @@ class pkgmgr{
 
         // PHP-CLI is not in the packages folder, its version is the running one.
         $installedVersion = ($packageId === "php_cli") ? PHP_CLI_VERSION : (self::localPackageInfo($packageId)['version'] ?? null);
-        if($installedVersion === $version){
-            mklog(1, "The installed version of $packageId already matches");
+        // Updating never goes back to an older version: a newer one installed by hand (not published yet) is kept.
+        // A particular version asked for (pkgmgr install <package>-<version> -overwrite) is still installed, older or not.
+        $keepNewer = $latestWanted && is_string($installedVersion) && self::isValidVersion($installedVersion) && version_compare($installedVersion, $version, '>');
+        if($installedVersion === $version || $keepNewer){
+            mklog(1, $keepNewer
+                ? "The installed version of $packageId ($installedVersion) is newer than the latest published one ($version), keeping it"
+                : "The installed version of $packageId already matches");
+            // Its dependencies are still installed or updated if they need to be, as the installed version lists them
+            // (a newer version than the published one can need packages, or versions of them, the published one doesn't).
+            if($getDependencies && $packageId !== "php_cli"){
+                self::getDependencies($packageId, (string) $installedVersion, self::localPackageInfo($packageId)['dependencies'] ?? []);
+            }
             return true;
         }
 
@@ -338,24 +350,7 @@ class pkgmgr{
         }
 
         if($getDependencies){
-            mklog(0, 'Downloading dependencies for package ' . $packageId);
-
-            foreach($info['dependencies'] ?? [] as $dependency){
-                $localDependencyInfo = self::localPackageInfo($dependency['id']);
-                if(is_array($localDependencyInfo)){
-                    if(version_compare($localDependencyInfo['version'], $dependency['min'], ">=")){
-                        continue;
-                    }
-                }
-                elseif($dependency['optional'] ?? false){
-                    // Optional dependencies are only updated, not installed.
-                    continue;
-                }
-
-                if(!self::downloadPackage($dependency['id'])){
-                    mklog(3, "Failed to download dependency " . $dependency['id'] . "-" . $dependency['min'] . " for package $packageId-$version");
-                }
-            }
+            self::getDependencies($packageId, $version, $info['dependencies'] ?? []);
         }
 
         if($packageId === "php_cli"){
@@ -407,6 +402,42 @@ class pkgmgr{
 
         mklog(1, 'Please restart PHP-CLI for the update to apply');
         return true;
+    }
+    /**
+     * Installs a package's dependencies that aren't installed, and updates those older than it needs.
+     * Optional ones are only updated, not installed.
+     *
+     * @param string $packageId The package they are for, for the log.
+     * @param string $version Its version, for the log.
+     * @param array $dependencies Its dependencies, from its information (['id', 'min', 'optional']).
+     */
+    private static function getDependencies(string $packageId, string $version, array $dependencies):void{
+        mklog(0, 'Downloading dependencies for package ' . $packageId);
+
+        foreach($dependencies as $dependency){
+            if(!is_array($dependency) || !is_string($dependency['id'] ?? null)){
+                continue;
+            }
+            $min = is_string($dependency['min'] ?? null) ? $dependency['min'] : "0.0.0";
+            $localDependencyInfo = self::localPackageInfo($dependency['id']);
+            if(is_array($localDependencyInfo)){
+                if(version_compare($localDependencyInfo['version'], $min, ">=")){
+                    continue;
+                }
+            }
+            elseif($dependency['optional'] ?? false){
+                // Optional dependencies are only updated, not installed.
+                continue;
+            }
+
+            if(!self::downloadPackage($dependency['id'])){
+                mklog(3, "Failed to download dependency " . $dependency['id'] . "-" . $min . " for package $packageId-$version");
+            }
+            elseif(version_compare(self::localPackageInfo($dependency['id'])['version'] ?? "0.0.0", $min, "<")){
+                // The newest published version is older than this package needs (one not published yet).
+                mklog(2, $packageId . "-" . $version . " needs " . $dependency['id'] . " " . $min . " or newer, which isn't published yet, install it by hand");
+            }
+        }
     }
     /**
      * Updates specified packages or all packages.
